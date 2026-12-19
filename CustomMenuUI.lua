@@ -1,7 +1,9 @@
--- CustomMenuUI (2).lua (All-in-One: gộp Client UI + Server FruitTeleport trong 1 file duy nhất)
+-- CustomMenuUI - restored client features + improved Fruit ESP / diagnostics
+-- LocalScript: chi quan sat cac doi tuong da duoc replicate den client.
+-- Chuc nang server khong the duoc bao dam khi game khong cai ServerScript tuong ung.
 -- Cách dùng:
 --   • Cách 1 (1 file duy nhất - nhanh gọn): Đặt làm LocalScript trong StarterPlayer > StarterPlayerScripts.
---     Menu sẽ tự chạy ở chế độ Client (đầy đủ tất cả tính năng).
+--     Menu chạy ở chế độ Client; tính năng cần quyền server không được xác nhận.
 --   • Cách 2 (Có phân quyền Server): Dán cùng file này vào 1 Script trong ServerScriptService
 --     và 1 LocalScript trong StarterPlayerScripts. Script sẽ tự nhận diện Server / Client.
 
@@ -26,8 +28,6 @@ local FRUIT_CONFIG = {
 	-- Tag CollectionService gắn trên trái (tùy chọn)
 	FRUIT_TAG = "Fruit",
 
-	-- Từ khóa tên vật phẩm dự phòng nếu không nằm trong thư mục hoặc chưa gắn Tag
-	NAME_KEYWORDS = { "fruit", "trai", "trái" },
 
 	-- Thời gian chờ giữa các lần dịch chuyển (giây)
 	TELEPORT_COOLDOWN = 1.0,
@@ -83,9 +83,9 @@ local STEP_FARM_HEIGHT = 1
 -- HÀM TÌM TRÁI DÙNG CHUNG
 -- ==========================================
 local function isInsidePlayerCharacter(instance)
-	local current = instance.Parent
+	local current = instance
 	while current and current ~= workspace do
-		if Players:GetPlayerFromCharacter(current) then
+		if current:IsA("Model") and Players:GetPlayerFromCharacter(current) then
 			return true
 		end
 		current = current.Parent
@@ -93,86 +93,161 @@ local function isInsidePlayerCharacter(instance)
 	return false
 end
 
-local function getItemPosition(item)
-	if not item or not item:IsDescendantOf(workspace) then
-		return nil
-	end
-	if isInsidePlayerCharacter(item) then
-		return nil
-	end
-
-	if item:IsA("BasePart") then
-		return item.Position
-	elseif item:IsA("Tool") then
+-- Cùng một BasePart được dùng cho vị trí, khoảng cách và Billboard.
+local function getWorldPart(item)
+	if not item or not item:IsDescendantOf(workspace) then return nil end
+	if item:IsA("BasePart") then return item end
+	if item:IsA("Tool") then
 		local handle = item:FindFirstChild("Handle")
-		if handle and handle:IsA("BasePart") then
-			return handle.Position
-		end
-		local part = item:FindFirstChildWhichIsA("BasePart", true)
-		return part and part.Position or nil
-	elseif item:IsA("Model") then
-		if item.PrimaryPart then
-			return item.PrimaryPart.Position
-		end
-		local ok, pivot = pcall(function()
-			return item:GetPivot().Position
-		end)
-		if ok then
-			return pivot
-		end
-		local part = item:FindFirstChildWhichIsA("BasePart", true)
-		return part and part.Position or nil
+		if handle and handle:IsA("BasePart") then return handle end
+		return nil -- không nhận Tool chưa có Handle hoặc chưa stream xong
+	end
+	if item:IsA("Model") then
+		return item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart", true)
 	end
 	return nil
 end
 
-local function matchesKeyword(name)
-	local lower = string.lower(name)
-	for _, keyword in ipairs(FRUIT_CONFIG.NAME_KEYWORDS) do
-		if string.find(lower, keyword, 1, true) then
-			return true
+local function getItemPosition(item)
+	if not item or isInsidePlayerCharacter(item) then return nil end
+	local part = getWorldPart(item)
+	return part and part.Position or nil
+end
+
+local FruitTracker = { indexed = {}, connections = {}, started = false }
+
+function FruitTracker.metadataName(item)
+	if not item then return nil end
+	local name = item:GetAttribute("FruitName")
+	if typeof(name) == "string" and name:match("%S") then return name end
+	local value = item:FindFirstChild("FruitName")
+	if value and value:IsA("StringValue") and value.Value:match("%S") then
+		return value.Value
+	end
+	return nil
+end
+
+function FruitTracker.name(item)
+	local name = FruitTracker.metadataName(item) or FruitTracker.metadataName(getWorldPart(item))
+	if name then return name end
+	return item.Name
+end
+
+function FruitTracker.explicit(item)
+	return CollectionService:HasTag(item, FRUIT_CONFIG.FRUIT_TAG)
+		or item:GetAttribute("IsFruit") == true
+		or FruitTracker.metadataName(item) ~= nil
+end
+
+function FruitTracker.inContainer(item)
+	local node = item.Parent
+	while node and node ~= workspace do
+		for _, name in ipairs(FRUIT_CONFIG.FRUIT_FOLDERS) do
+			if node:IsA("Folder") and node.Name == name then return true end
 		end
+		node = node.Parent
 	end
 	return false
 end
 
+function FruitTracker.nameMatches(item)
+	local name = string.lower(item.Name):match("^%s*(.-)%s*$")
+	return name == "fruit" or name:match("%sfruit$") ~= nil
+		or name:match("^fruit%s+.+") ~= nil
+end
+
+function FruitTracker.inCharacterOrStorage(item)
+	local node = item
+	while node and node ~= workspace do
+		if node:IsA("Backpack") or (node:IsA("Model") and
+			(Players:GetPlayerFromCharacter(node) or node:FindFirstChildOfClass("Humanoid"))) then
+			return true
+		end
+		node = node.Parent
+	end
+	return false
+end
+
+function FruitTracker.isFruit(item)
+	if not item or not item:IsDescendantOf(workspace) then return false end
+	if FruitTracker.inCharacterOrStorage(item) then return false end
+	if not getWorldPart(item) then return false end
+	if FruitTracker.explicit(item) then return true end
+	if item:IsA("Tool") then
+		-- Fallback thận trọng: Tool có Handle, tên trái rõ ràng hoặc thư mục trái.
+		return FruitTracker.nameMatches(item) or FruitTracker.inContainer(item)
+	end
+	-- Model / mesh trang trí không được tự nhận chỉ vì tên chứa 'fruit'.
+	return item:IsA("Model") and FruitTracker.inContainer(item) and FruitTracker.nameMatches(item)
+end
+
+function FruitTracker.canonical(item)
+	-- Tag có thể nằm ở Handle/mesh, tránh sinh ESP trùng trên Tool và part con.
+	local node = item
+	local candidate = nil
+	while node and node ~= workspace do
+		if node:IsA("Tool") then
+			if FruitTracker.isFruit(node) then return node end
+			if FruitTracker.explicit(item) and getWorldPart(node)
+				and not FruitTracker.inCharacterOrStorage(node) then return node end
+			return nil
+		end
+		if (node:IsA("BasePart") or node:IsA("Model")) and FruitTracker.isFruit(node) then
+			candidate = node
+		end
+		node = node.Parent
+	end
+	return candidate
+end
+
+function FruitTracker.index(item)
+	if not (item:IsA("Tool") or item:IsA("Model") or item:IsA("BasePart")) then
+		-- FruitName có thể đến sau model khi streaming.
+		if item.Name == "FruitName" and item:IsA("StringValue") and item.Parent then
+			FruitTracker.index(item.Parent)
+		end
+		return
+	end
+	if item:IsA("Tool") or FruitTracker.explicit(item) or
+		(item:IsA("Model") and FruitTracker.inContainer(item) and FruitTracker.nameMatches(item)) then
+		FruitTracker.indexed[item] = true
+	end
+end
+
+function FruitTracker.start()
+	if FruitTracker.started then return end
+	FruitTracker.started = true
+	-- Connect trước khi snapshot để không bỏ lỡ trái xuất hiện lúc index.
+	table.insert(FruitTracker.connections, workspace.DescendantAdded:Connect(FruitTracker.index))
+	table.insert(FruitTracker.connections, workspace.DescendantRemoving:Connect(function(item)
+		FruitTracker.indexed[item] = nil
+	end))
+	for _, item in ipairs(workspace:GetDescendants()) do FruitTracker.index(item) end
+end
+
+function FruitTracker.stop()
+	for _, conn in ipairs(FruitTracker.connections) do conn:Disconnect() end
+	table.clear(FruitTracker.connections)
+	table.clear(FruitTracker.indexed)
+	FruitTracker.started = false
+end
+
 local function collectFruits()
+	FruitTracker.start()
 	local seen = {}
 	local candidates = {}
-
-	local function addCandidate(obj)
-		if obj and not seen[obj] and obj:IsDescendantOf(workspace) and not isInsidePlayerCharacter(obj) then
-			seen[obj] = true
-			table.insert(candidates, obj)
+	local function add(item)
+		local canonical = FruitTracker.canonical(item)
+		if canonical and not seen[canonical] then
+			seen[canonical] = true
+			table.insert(candidates, canonical)
 		end
 	end
-
-	if FRUIT_CONFIG.FRUIT_TAG and FRUIT_CONFIG.FRUIT_TAG ~= "" then
-		for _, tagged in ipairs(CollectionService:GetTagged(FRUIT_CONFIG.FRUIT_TAG)) do
-			addCandidate(tagged)
-		end
+	-- Tag thay đổi trên instance đã tồn tại cũng được nhận diện.
+	for _, tagged in ipairs(CollectionService:GetTagged(FRUIT_CONFIG.FRUIT_TAG)) do add(tagged) end
+	for item in pairs(FruitTracker.indexed) do
+		if item:IsDescendantOf(workspace) then add(item) else FruitTracker.indexed[item] = nil end
 	end
-
-	for _, folderName in ipairs(FRUIT_CONFIG.FRUIT_FOLDERS) do
-		local folder = workspace:FindFirstChild(folderName)
-		if folder then
-			for _, child in ipairs(folder:GetChildren()) do
-				addCandidate(child)
-			end
-		end
-	end
-
-	if #candidates == 0 then
-		for _, child in ipairs(workspace:GetChildren()) do
-			if (child:IsA("Tool") or child:IsA("Model") or child:IsA("BasePart"))
-				and not Players:GetPlayerFromCharacter(child)
-				and matchesKeyword(child.Name)
-			then
-				addCandidate(child)
-			end
-		end
-	end
-
 	return candidates
 end
 
@@ -443,6 +518,7 @@ local state = {
 	autoFruitEnabled = false,
 	autoCollectEnabled = false,
 	fruitEspEnabled = false,
+	fruitNotifyEnabled = false,
 	autoFarmEnabled = false,
 	autoQuestEnabled = true,
 	autoEquipEnabled = true,
@@ -481,9 +557,10 @@ local flyAlignOri = nil
 local localLastTeleport = 0
 local lastDashTime = 0
 local lastFarmAttackTime = 0
-local lastQuestTryTime = 0
+local lastQuestTryTime = -math.huge
 local clientEnergyMaxCache = {}
 local fruitRemote = ReplicatedStorage:WaitForChild("FruitTeleportEvent", 2)
+if fruitRemote and not fruitRemote:IsA("RemoteEvent") then fruitRemote = nil end
 
 -- Lưu trạng thái gốc của Lighting để khôi phục khi tắt Fullbright
 local origLighting = {
@@ -543,6 +620,29 @@ local function getCharacterParts(character)
 	local rootPart = char:FindFirstChild("HumanoidRootPart")
 	return char, humanoid, rootPart
 end
+
+local MovementDiagnostics = { generation = 0 }
+function MovementDiagnostics.move(char, rootPart, target, label, description)
+	MovementDiagnostics.generation += 1
+	local token = MovementDiagnostics.generation
+	local rootOffset = char:GetPivot():ToObjectSpace(rootPart.CFrame)
+	local expected = target * rootOffset
+	rootPart.AssemblyLinearVelocity = Vector3.zero
+	rootPart.AssemblyAngularVelocity = Vector3.zero
+	char:PivotTo(target)
+	if label and label.Parent then label.Text = "Đang kiểm tra TP: " .. description end
+	task.delay(0.9, function()
+		if not isAlive or token ~= MovementDiagnostics.generation or player.Character ~= char then return end
+		if not label or not label.Parent or not rootPart.Parent then return end
+		local deviation = (rootPart.Position - expected.Position).Magnitude
+		if deviation <= 15 then
+			label.Text = "Client gần đích: " .. description .. " (chưa xác nhận server)"
+		else
+			label.Text = string.format("Đã lệch đích %.0f studs; có thể bị server chỉnh", deviation)
+		end
+	end)
+end
+
 
 -- ==========================================
 -- LOGIC WALKSPEED, JUMPPOWER & GRAVITY
@@ -986,16 +1086,25 @@ end
 -- ==========================================
 -- LOGIC ESP (TRÁI CÂY & NGƯỜI CHƠI)
 -- ==========================================
+local previousEsp = playerGui:FindFirstChild("CustomMenuESP")
+if previousEsp then previousEsp:Destroy() end
 local espFolder = Instance.new("Folder")
 espFolder.Name = "CustomMenuESP"
 espFolder.Parent = playerGui
+-- Highlight ở thư mục 3D riêng (tạo local), Billboard trong PlayerGui.
+local highlightFolder = Instance.new("Folder")
+highlightFolder.Name = "CustomMenuLocalHighlights_" .. tostring(player.UserId)
+local oldHighlights = workspace:FindFirstChild(highlightFolder.Name)
+if oldHighlights then oldHighlights:Destroy() end
+highlightFolder.Parent = workspace
 
 local function makeBillboard(adornee, textColor)
 	local bb = Instance.new("BillboardGui")
 	bb.AlwaysOnTop = true
-	bb.Size = UDim2.new(0, 140, 0, 26)
+	bb.Size = UDim2.new(0, 230, 0, 28)
 	bb.StudsOffset = Vector3.new(0, 2.8, 0)
 	bb.Adornee = adornee
+	bb.MaxDistance = 0 -- không giới hạn khoảng cách của đối tượng đã stream
 	bb.Parent = espFolder
 
 	local lbl = Instance.new("TextLabel")
@@ -1020,7 +1129,7 @@ local function makeHighlight(target, fillColor, outlineColor)
 	hl.OutlineTransparency = 0.1
 	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
 	hl.Adornee = target
-	hl.Parent = espFolder
+	hl.Parent = highlightFolder
 	return hl
 end
 
@@ -1040,60 +1149,70 @@ local function clearPlayerEsp()
 	end
 end
 
-local function getAdorneePart(item)
-	if item:IsA("BasePart") then
-		return item
-	elseif item:IsA("Tool") then
-		return item:FindFirstChild("Handle") or item:FindFirstChildWhichIsA("BasePart", true)
-	elseif item:IsA("Model") then
-		return item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart", true)
-	end
-	return nil
-end
-
-local function updateFruitEsp(rootPart)
+local function updateFruitEsp(rootPart, fruits)
 	if not state.fruitEspEnabled then
-		if next(fruitEspObjects) ~= nil then
-			clearFruitEsp()
-		end
-		return 0
+		if next(fruitEspObjects) ~= nil then clearFruitEsp() end
+		return #fruits
 	end
-
-	local fruits = collectFruits()
 	local activeSet = {}
-
 	for _, item in ipairs(fruits) do
-		local adornee = getAdorneePart(item)
-		local pos = getItemPosition(item)
-		if adornee and pos then
+		local adornee = getWorldPart(item)
+		if adornee then
 			activeSet[item] = true
 			local data = fruitEspObjects[item]
+			-- Tool không phải kiểu Adornee phù hợp của Highlight; dùng Handle.
+			local highlightTarget = item:IsA("Model") and item or adornee
 			if not data then
-				local hl = makeHighlight(item, Color3.fromRGB(255, 196, 61), Color3.fromRGB(255, 232, 120))
+				local hl = makeHighlight(highlightTarget, Color3.fromRGB(255, 196, 61), Color3.fromRGB(255, 232, 120))
 				local bb, lbl = makeBillboard(adornee, Color3.fromRGB(255, 214, 92))
 				data = { Highlight = hl, Billboard = bb, Label = lbl }
 				fruitEspObjects[item] = data
 			else
+				data.Highlight.Adornee = highlightTarget
 				data.Billboard.Adornee = adornee
 			end
-
-			local distText = ""
-			if rootPart then
-				distText = string.format(" [%.0fm]", (pos - rootPart.Position).Magnitude)
-			end
-			data.Label.Text = item.Name .. distText
+			local distance = rootPart and string.format(" [%.0f studs]", (adornee.Position - rootPart.Position).Magnitude) or ""
+			data.Label.Text = FruitTracker.name(item) .. distance
 		end
 	end
-
 	for obj, data in pairs(fruitEspObjects) do
-		if not activeSet[obj] or not obj:IsDescendantOf(workspace) then
-			if data.Highlight then data.Highlight:Destroy() end
-			if data.Billboard then data.Billboard:Destroy() end
+		if not activeSet[obj] then
+			data.Highlight:Destroy()
+			data.Billboard:Destroy()
 			fruitEspObjects[obj] = nil
 		end
 	end
-
 	return #fruits
+end
+
+-- Không coi đối tượng vừa stream vào là chắc chắn vừa spawn trên server.
+-- Weak keys: không giữ tham chiếu tới trái đã bị hủy / nhặt.
+FruitTracker.notified = setmetatable({}, { __mode = "k" })
+FruitTracker.baselineReady = false
+function FruitTracker.updateNotifications(fruits)
+	if not state.fruitNotifyEnabled then
+		FruitTracker.baselineReady = false
+		return
+	end
+	local fresh = {}
+	for _, item in ipairs(fruits) do
+		if not FruitTracker.notified[item] then
+			FruitTracker.notified[item] = true
+			if FruitTracker.baselineReady then table.insert(fresh, FruitTracker.name(item)) end
+		end
+	end
+	FruitTracker.baselineReady = true
+	if #fresh == 0 then return end
+	local message = table.concat(fresh, ", ", 1, math.min(#fresh, 3))
+	if #fresh > 3 then message = message .. " +" .. tostring(#fresh - 3) end
+	if uiRefs.fruitNotificationLabel then
+		uiRefs.fruitNotificationLabel.Text = "Mới phát hiện: " .. message
+	end
+	pcall(function()
+		game:GetService("StarterGui"):SetCore("SendNotification", {
+			Title = "Phát hiện trái ở client", Text = message, Duration = 5,
+		})
+	end)
 end
 
 local function updatePlayerEsp(rootPart)
@@ -1264,7 +1383,7 @@ local function hasActiveQuest()
 	end
 
 	local containers = { player, player:FindFirstChild("Data"), player:FindFirstChild("QuestData") }
-	for _, container in ipairs(containers) do
+	for _, container in pairs(containers) do
 		if container then
 			for _, name in ipairs({ "ActiveQuest", "CurrentQuest", "HasQuest" }) do
 				local obj = container:FindFirstChild(name)
@@ -1281,6 +1400,66 @@ local function hasActiveQuest()
 		end
 	end
 	return false
+end
+
+-- Chỉ dùng metadata có sẵn, không suy đoán tên RemoteEvent / quest ID của game.
+local QuestMetadata = {}
+function QuestMetadata.string(container, names)
+	if not container then return nil end
+	for _, name in ipairs(names) do
+		local attr = container:GetAttribute(name)
+		if typeof(attr) == "string" and attr:match("%S") then return attr end
+		local value = container:FindFirstChild(name)
+		if value and value:IsA("StringValue") and value.Value:match("%S") then return value.Value end
+	end
+	return nil
+end
+function QuestMetadata.number(container, names)
+	if not container then return nil end
+	for _, name in ipairs(names) do
+		local attr = container:GetAttribute(name)
+		if typeof(attr) == "number" then return attr end
+		local value = container:FindFirstChild(name)
+		if value and (value:IsA("NumberValue") or value:IsA("IntValue")) then return value.Value end
+	end
+	return nil
+end
+function QuestMetadata.target()
+	return QuestMetadata.string(player, {"ActiveQuestTarget", "QuestTarget"})
+		or QuestMetadata.string(player:FindFirstChild("QuestData"), {"ActiveQuestTarget", "QuestTarget", "EnemyName", "TargetName"})
+		or QuestMetadata.string(player:FindFirstChild("Data"), {"ActiveQuestTarget", "QuestTarget"})
+end
+function QuestMetadata.level()
+	return QuestMetadata.number(player, {"Level"})
+		or QuestMetadata.number(player:FindFirstChild("Data"), {"Level"})
+		or QuestMetadata.number(player:FindFirstChild("leaderstats"), {"Level"})
+end
+function QuestMetadata.enemyMatches(model, wanted)
+	if not wanted then return false end
+	local id = QuestMetadata.string(model, {"EnemyId", "EnemyName", "MobName"}) or model.Name
+	return string.lower(id) == string.lower(wanted)
+end
+
+function QuestMetadata.selectGiver(givers, level, origin)
+	local nearest = nil
+	local nearestDist = math.huge
+	local bestMinLevel = -math.huge
+	if not level then return nil end
+	for _, g in ipairs(givers) do
+		local minLevel = QuestMetadata.number(g.Instance, {"MinLevel", "RequiredLevel", "QuestLevel"})
+		local maxLevel = QuestMetadata.number(g.Instance, {"MaxLevel"})
+		local questTarget = QuestMetadata.string(g.Instance, {"QuestTarget", "EnemyName", "TargetName"})
+		if minLevel and questTarget and level >= minLevel and (not maxLevel or level <= maxLevel) then
+			local dist = (g.Position - origin).Magnitude
+			if minLevel > bestMinLevel or (minLevel == bestMinLevel and dist < nearestDist) then
+				bestMinLevel = minLevel
+				nearestDist = dist
+				nearest = g
+			end
+		end
+	end
+	return nearest
+
 end
 
 local function collectQuestGivers()
@@ -1347,26 +1526,16 @@ local function tryAcceptNearestQuest(char, rootPart)
 		return false
 	end
 
+	-- Giới hạn cả lần quét không có kết quả, tránh GetDescendants mỗi 0.18 giây.
+	lastQuestTryTime = now
+	if not QuestMetadata.level() then return false end
 	local givers = collectQuestGivers()
 	if #givers == 0 then
 		return false
 	end
 
-	local nearest = nil
-	local nearestDist = math.huge
-	for _, g in ipairs(givers) do
-		local dist = (g.Position - rootPart.Position).Magnitude
-		if dist < nearestDist then
-			nearestDist = dist
-			nearest = g
-		end
-	end
-
-	if not nearest then
-		return false
-	end
-
-	lastQuestTryTime = now
+	local nearest = QuestMetadata.selectGiver(givers, QuestMetadata.level(), rootPart.Position)
+	if not nearest then return false end
 	rootPart.AssemblyLinearVelocity = Vector3.zero
 	char:PivotTo(CFrame.new(nearest.Position + Vector3.new(0, 3, 3), nearest.Position))
 	if uiRefs.farmStatusLabel then
@@ -1394,15 +1563,30 @@ local function stepAutoFarm()
 		return
 	end
 
-	-- Tự nhận nhiệm vụ trước khi đi đánh quái
-	if state.autoQuestEnabled and tryAcceptNearestQuest(char, rootPart) then
-		return
+	local target
+	if state.autoQuestEnabled then
+		local wanted = QuestMetadata.target()
+		if not hasActiveQuest() or not wanted then
+			if not hasActiveQuest() and tryAcceptNearestQuest(char, rootPart) then return end
+			if uiRefs.farmStatusLabel then
+				uiRefs.farmStatusLabel.Text = "Chờ nhiệm vụ + mục tiêu xác nhận; không đánh quái sai"
+			end
+			return
+		end
+		local bestDistance = math.huge
+		for _, enemy in ipairs(collectEnemies()) do
+			if QuestMetadata.enemyMatches(enemy.Model, wanted) then
+				local distance = (enemy.Root.Position - rootPart.Position).Magnitude
+				if distance < bestDistance then bestDistance = distance; target = enemy end
+			end
+		end
+	else
+		-- Chế độ cũ vẫn có thể được chọn bằng cách tắt Auto Quest.
+		target = findNearestEnemy(rootPart)
 	end
-
-	local target = findNearestEnemy(rootPart)
 	if not target then
 		if uiRefs.farmStatusLabel then
-			uiRefs.farmStatusLabel.Text = "Cày Level: Không thấy quái"
+			uiRefs.farmStatusLabel.Text = state.autoQuestEnabled and "Không thấy quái đúng nhiệm vụ" or "Cày Level: Không thấy quái"
 		end
 		return
 	end
@@ -1410,7 +1594,11 @@ local function stepAutoFarm()
 	local targetPos = target.Root.Position
 	local standPos = targetPos + Vector3.new(0, state.farmHeight, 0)
 	rootPart.AssemblyLinearVelocity = Vector3.zero
-	char:PivotTo(CFrame.lookAt(standPos, targetPos))
+	rootPart.AssemblyAngularVelocity = Vector3.zero
+	local look = target.Root.CFrame.LookVector
+	local facing = Vector3.new(look.X, 0, look.Z)
+	if facing.Magnitude < 0.001 then facing = Vector3.new(0, 0, -1) end
+	char:PivotTo(CFrame.lookAt(standPos, standPos + facing.Unit))
 
 	local tool = equipFirstTool(char, humanoid)
 	local now = os.clock()
@@ -1423,7 +1611,7 @@ local function stepAutoFarm()
 
 	if uiRefs.farmStatusLabel then
 		uiRefs.farmStatusLabel.Text = string.format(
-			"Đang đánh: %s (%.0f/%.0f)",
+			"Client thử đánh: %s (%.0f/%.0f)",
 			target.Model.Name,
 			target.Humanoid.Health,
 			target.Humanoid.MaxHealth
@@ -2090,11 +2278,11 @@ end)
 -- ==========================================
 local fruitStatusLabel = createInfoLabel(
 	itemsPage,
-	fruitRemote and "Trạng thái: Sẵn sàng (Server)" or "Trạng thái: Sẵn sàng (Client)",
+	fruitRemote and "Trạng thái: Có remote của script" or "Client: không có remote của script",
 	5,
-	18
+	34
 )
-local fruitCountLabel = createInfoLabel(itemsPage, "Trái trên bản đồ: 0", 6, 18)
+local fruitCountLabel = createInfoLabel(itemsPage, "Trái client thấy: 0", 6, 18)
 
 local function teleportLocalToNearestFruit(isAuto)
 	local char, humanoid, rootPart = getCharacterParts()
@@ -2126,9 +2314,7 @@ local function teleportLocalToNearestFruit(isAuto)
 	end
 
 	localLastTeleport = now
-	rootPart.AssemblyLinearVelocity = Vector3.zero
-	char:PivotTo(CFrame.new(pos + FRUIT_CONFIG.TELEPORT_OFFSET))
-	fruitStatusLabel.Text = "Đã tới: " .. fruit.Name
+	MovementDiagnostics.move(char, rootPart, CFrame.new(pos + FRUIT_CONFIG.TELEPORT_OFFSET), fruitStatusLabel, FruitTracker.name(fruit))
 end
 
 local autoFruitCheckbox
@@ -2138,7 +2324,7 @@ autoFruitCheckbox = createCheckbox(itemsPage, "Tự dịch chuyển tới trái"
 		fruitRemote:FireServer("toggle", isOn)
 	else
 		if isOn then
-			fruitStatusLabel.Text = "Đang bật tự tìm trái (Client)..."
+			fruitStatusLabel.Text = "Đang bật tự tìm trái; TP chưa xác nhận server"
 			teleportLocalToNearestFruit(true)
 		else
 			fruitStatusLabel.Text = "Trạng thái: Đã tắt tự tìm"
@@ -2170,23 +2356,23 @@ end)
 
 createSectionDivider(itemsPage, 7)
 
-local farmStatusLabel = createInfoLabel(itemsPage, "Cày Level: Đang tắt", 12, 18)
+local farmStatusLabel = createInfoLabel(itemsPage, "Cày Level: Đang tắt", 12, 34)
 uiRefs.farmStatusLabel = farmStatusLabel
 
 uiRefs.autoFarmCheckbox = createCheckbox(itemsPage, "Tự cày Level (Auto Farm)", state.autoFarmEnabled, 8, function(isOn)
 	state.autoFarmEnabled = isOn
 	if isOn then
-		farmStatusLabel.Text = "Cày Level: Đang tìm quái..."
+		farmStatusLabel.Text = "Cày Level: logic cũ, chưa xác nhận nhiệm vụ game"
 	else
 		farmStatusLabel.Text = "Cày Level: Đang tắt"
 	end
 	syncMiniIndicator()
 end)
 
-createCheckbox(itemsPage, "Tự nhận nhiệm vụ (Auto Quest)", state.autoQuestEnabled, 9, function(isOn)
+createCheckbox(itemsPage, "Auto Quest (cần metadata nhiệm vụ)", state.autoQuestEnabled, 9, function(isOn)
 	state.autoQuestEnabled = isOn
 	if isOn then
-		lastQuestTryTime = 0
+		lastQuestTryTime = -math.huge
 	end
 end)
 
@@ -2197,6 +2383,23 @@ end)
 createNumberRow(itemsPage, "Độ cao né đòn", state.farmHeight, MIN_FARM_HEIGHT, MAX_FARM_HEIGHT, STEP_FARM_HEIGHT, 11, function(val)
 	state.farmHeight = val
 end)
+
+createSectionDivider(itemsPage, 13)
+uiRefs.fruitNotificationLabel = createInfoLabel(itemsPage, "Chưa có trái mới được client phát hiện", 15, 38)
+createCheckbox(itemsPage, "Thông báo trái mới phát hiện", state.fruitNotifyEnabled, 14, function(isOn)
+	state.fruitNotifyEnabled = isOn
+	FruitTracker.baselineReady = false
+	table.clear(FruitTracker.notified)
+	if isOn then
+		-- Snapshot ngay khi bật để không thông báo lại toàn bộ trái có sẵn.
+		FruitTracker.updateNotifications(collectFruits())
+		uiRefs.fruitNotificationLabel.Text = "Đang theo dõi trái client nhìn thấy"
+	else
+		uiRefs.fruitNotificationLabel.Text = "Thông báo đã tắt"
+	end
+end)
+createInfoLabel(itemsPage, "Chỉ thấy trái đã replicate; Streaming có thể ẩn trái ở xa.", 16, 34)
+createInfoLabel(itemsPage, "Auto Quest cần ID mục tiêu từ game. Tắt Auto Quest để dùng chế độ quái gần nhất cũ.", 17, 48)
 
 if fruitRemote then
 	trackConn(fruitRemote.OnClientEvent:Connect(function(message)
@@ -2283,7 +2486,7 @@ targetBtn = createFlatButton(utilityPage, "Mục tiêu: Chưa chọn (Bấm ch�
 	refreshTargetLabel()
 end)
 
-local utilityStatusLabel = createInfoLabel(utilityPage, "Sẵn sàng", 10, 18)
+local utilityStatusLabel = createInfoLabel(utilityPage, "Sẵn sàng", 10, 38)
 
 createFlatButton(utilityPage, "Dịch chuyển tới mục tiêu", 7, function()
 	local target = state.selectedTargetPlayer
@@ -2298,9 +2501,7 @@ createFlatButton(utilityPage, "Dịch chuyển tới mục tiêu", 7, function()
 		utilityStatusLabel.Text = "Không tìm thấy nhân vật"
 		return
 	end
-	myRoot.AssemblyLinearVelocity = Vector3.zero
-	player.Character:PivotTo(targetRoot.CFrame * CFrame.new(0, 3, -3))
-	utilityStatusLabel.Text = "Đã tới gần " .. target.DisplayName
+	MovementDiagnostics.move(player.Character, myRoot, targetRoot.CFrame * CFrame.new(0, 3, -3), utilityStatusLabel, target.DisplayName)
 end)
 
 createSectionDivider(utilityPage, 8)
@@ -2354,9 +2555,7 @@ end)
 loadPosBtn.Activated:Connect(function()
 	local char, _, myRoot = getCharacterParts()
 	if char and myRoot and state.savedCFrame then
-		myRoot.AssemblyLinearVelocity = Vector3.zero
-		char:PivotTo(state.savedCFrame)
-		utilityStatusLabel.Text = "Đã quay về vị trí lưu"
+		MovementDiagnostics.move(char, myRoot, state.savedCFrame * (char:GetPivot():ToObjectSpace(myRoot.CFrame)):Inverse(), utilityStatusLabel, "Vị trí lưu")
 	else
 		utilityStatusLabel.Text = "Bạn chưa lưu vị trí nào"
 	end
@@ -2636,6 +2835,8 @@ destroyMenu = function()
 	state.autoCollectEnabled = false
 	state.autoFarmEnabled = false
 	state.fruitEspEnabled = false
+	state.fruitNotifyEnabled = false
+	if fruitRemote then fruitRemote:FireServer("toggle", false) end
 	state.playerEspEnabled = false
 	state.fullbrightEnabled = false
 	state.antiAfkEnabled = false
@@ -2655,6 +2856,9 @@ destroyMenu = function()
 	applyFov()
 	clearFruitEsp()
 	clearPlayerEsp()
+	FruitTracker.stop()
+	espFolder:Destroy()
+	highlightFolder:Destroy()
 
 	if walkSpeedConn then walkSpeedConn:Disconnect(); walkSpeedConn = nil end
 	if jumpPowerConn then jumpPowerConn:Disconnect(); jumpPowerConn = nil end
@@ -2696,16 +2900,11 @@ task.spawn(function()
 		local _, _, rootPart = getCharacterParts()
 
 		-- Cập nhật số lượng trái + Fruit ESP + Player ESP
-		local fruitCount = 0
-		if state.fruitEspEnabled then
-			fruitCount = updateFruitEsp(rootPart)
-		else
-			if next(fruitEspObjects) ~= nil then
-				clearFruitEsp()
-			end
-			fruitCount = #collectFruits()
-		end
-		fruitCountLabel.Text = "Trái trên bản đồ: " .. tostring(fruitCount)
+		if not isAlive or not screenGui.Parent then break end
+		local fruits = collectFruits()
+		local fruitCount = updateFruitEsp(rootPart, fruits)
+		FruitTracker.updateNotifications(fruits)
+		fruitCountLabel.Text = "Trái client thấy: " .. tostring(fruitCount)
 
 		updatePlayerEsp(rootPart)
 
@@ -2718,8 +2917,6 @@ task.spawn(function()
 		if state.autoCollectEnabled then
 			tryAutoCollectFruits(rootPart)
 		end
-
-		-- Tự dịch chuyển nội bộ khi chạy 1 file LocalScript duy nhất (không có Server Script)
 		if not fruitRemote and state.autoFruitEnabled and autoScanTimer >= FRUIT_CONFIG.AUTO_SCAN_INTERVAL then
 			autoScanTimer = 0
 			teleportLocalToNearestFruit(true)
