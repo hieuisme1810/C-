@@ -1,7 +1,7 @@
 -- CustomMenuUI (2).lua (All-in-One: gộp Client UI + Server FruitTeleport trong 1 file duy nhất)
 -- Cách dùng:
 --   • Cách 1 (1 file duy nhất - nhanh gọn): Đặt làm LocalScript trong StarterPlayer > StarterPlayerScripts.
---     Menu sẽ tự chạy ở chế độ Client (đầy đủ Di chuyển + Tự dịch chuyển tới trái).
+--     Menu sẽ tự chạy ở chế độ Client (đầy đủ tất cả tính năng).
 --   • Cách 2 (Có phân quyền Server): Dán cùng file này vào 1 Script trong ServerScriptService
 --     và 1 LocalScript trong StarterPlayerScripts. Script sẽ tự nhận diện Server / Client.
 
@@ -40,7 +40,44 @@ local FRUIT_CONFIG = {
 
 	-- Bỏ qua tự dịch chuyển nếu đã đứng gần trái trong phạm vi này (studs)
 	MIN_TELEPORT_DISTANCE = 6,
+
+	-- Khoảng cách tự nhặt trái / kích hoạt ProximityPrompt (studs)
+	AUTO_COLLECT_DISTANCE = 14,
 }
+
+-- ==========================================
+-- CẤU HÌNH TỰ CÀY LEVEL (AUTO FARM NPC / QUÁI)
+-- ==========================================
+local FARM_CONFIG = {
+	-- Tên các thư mục chứa quái / NPC trong Workspace
+	ENEMY_FOLDERS = { "Enemies", "NPCs", "Monsters", "Mobs" },
+
+	-- Tag CollectionService gắn trên quái (tùy chọn)
+	ENEMY_TAG = "Enemy",
+
+	-- Chu kỳ cập nhật vị trí & đánh quái (giây)
+	SCAN_INTERVAL = 0.18,
+
+	-- Khoảng thời gian giữa 2 lần kích hoạt Tool:Activate() (giây)
+	ATTACK_COOLDOWN = 0.2,
+
+	-- Tên các thư mục chứa NPC giao nhiệm vụ trong Workspace
+	QUEST_FOLDERS = { "QuestNPCs", "Quests", "QuestGivers" },
+
+	-- Tag CollectionService gắn trên NPC nhiệm vụ (tùy chọn)
+	QUEST_TAG = "QuestGiver",
+
+	-- Từ khóa nhận diện ProximityPrompt nhiệm vụ dự phòng
+	QUEST_KEYWORDS = { "quest", "nhiệm vụ", "nhiem vu", "mission" },
+
+	-- Thời gian chờ tối thiểu giữa các lần tự nhận nhiệm vụ (giây)
+	QUEST_RETRY_COOLDOWN = 8.0,
+}
+
+local DEFAULT_FARM_HEIGHT = 8
+local MIN_FARM_HEIGHT = 2
+local MAX_FARM_HEIGHT = 25
+local STEP_FARM_HEIGHT = 1
 
 -- ==========================================
 -- HÀM TÌM TRÁI DÙNG CHUNG
@@ -104,7 +141,7 @@ local function collectFruits()
 	local candidates = {}
 
 	local function addCandidate(obj)
-		if obj and not seen[obj] and obj:IsDescendantOf(workspace) then
+		if obj and not seen[obj] and obj:IsDescendantOf(workspace) and not isInsidePlayerCharacter(obj) then
 			seen[obj] = true
 			table.insert(candidates, obj)
 		end
@@ -172,7 +209,45 @@ if RunService:IsServer() then
 	end
 
 	local autoEnabled = {}
+	local noEnergyPlayers = {}
+	local energyMaxCache = {}
 	local lastTeleportTime = {}
+
+	local ENERGY_NAMES = { energy = true, stamina = true, nangluong = true, ["năng lượng"] = true }
+	local MAX_ENERGY_NAMES = { maxenergy = true, maxstamina = true, maxnangluong = true }
+
+	local function refillPlayerEnergyServer(targetPlayer)
+		local containers = { targetPlayer, targetPlayer.Character }
+		for _, container in ipairs(containers) do
+			if container then
+				for _, desc in ipairs(container:GetDescendants()) do
+					if desc:IsA("NumberValue") or desc:IsA("IntValue") then
+						local lower = string.lower(desc.Name)
+						if ENERGY_NAMES[lower] then
+							local maxVal = nil
+							if desc.Parent then
+								for _, sib in ipairs(desc.Parent:GetChildren()) do
+									if (sib:IsA("NumberValue") or sib:IsA("IntValue")) and MAX_ENERGY_NAMES[string.lower(sib.Name)] then
+										maxVal = sib.Value
+										break
+									end
+								end
+							end
+							if not maxVal then
+								if not energyMaxCache[desc] or desc.Value > energyMaxCache[desc] then
+									energyMaxCache[desc] = desc.Value
+								end
+								maxVal = energyMaxCache[desc]
+							end
+							if maxVal and desc.Value < maxVal then
+								desc.Value = maxVal
+							end
+						end
+					end
+				end
+			end
+		end
+	end
 
 	local function isAuthorized(targetPlayer)
 		if FRUIT_CONFIG.ALLOW_ALL_PLAYERS then
@@ -237,6 +312,24 @@ if RunService:IsServer() then
 			end
 		elseif action == "teleport_now" then
 			teleportPlayerToNearestFruit(targetPlayer, false)
+		elseif action == "no_energy" then
+			local isOn = (value == true)
+			noEnergyPlayers[targetPlayer] = isOn
+			if isOn then
+				refillPlayerEnergyServer(targetPlayer)
+			end
+		elseif action == "collect_fruit" and typeof(value) == "Instance" and value:IsDescendantOf(workspace) then
+			local char = targetPlayer.Character
+			local rootPart = char and char:FindFirstChild("HumanoidRootPart")
+			local pos = getItemPosition(value)
+			if rootPart and pos and (pos - rootPart.Position).Magnitude <= FRUIT_CONFIG.AUTO_COLLECT_DISTANCE + 8 then
+				local prompt = value:FindFirstChildWhichIsA("ProximityPrompt", true)
+				if prompt then
+					prompt:InputHoldBegin()
+					task.wait(math.min(prompt.HoldDuration or 0, 0.2))
+					prompt:InputHoldEnd()
+				end
+			end
 		end
 	end)
 
@@ -251,8 +344,20 @@ if RunService:IsServer() then
 		end
 	end)
 
+	task.spawn(function()
+		while true do
+			task.wait(0.25)
+			for targetPlayer, isOn in pairs(noEnergyPlayers) do
+				if isOn and targetPlayer.Parent == Players then
+					refillPlayerEnergyServer(targetPlayer)
+				end
+			end
+		end
+	end)
+
 	Players.PlayerRemoving:Connect(function(targetPlayer)
 		autoEnabled[targetPlayer] = nil
+		noEnergyPlayers[targetPlayer] = nil
 		lastTeleportTime[targetPlayer] = nil
 	end)
 
@@ -264,6 +369,12 @@ end
 -- ==========================================
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+local GuiService = game:GetService("GuiService")
+local VirtualUser = nil
+pcall(function()
+	VirtualUser = game:GetService("VirtualUser")
+end)
 
 local player = Players.LocalPlayer
 if not player then
@@ -295,7 +406,25 @@ local MIN_FLY_SPEED = 20
 local MAX_FLY_SPEED = 250
 local STEP_FLY_SPEED = 10
 
+local DEFAULT_DASH_SPEED = 95
+local MIN_DASH_SPEED = 40
+local MAX_DASH_SPEED = 200
+local STEP_DASH_SPEED = 10
+local DASH_DURATION = 0.18
+local DASH_COOLDOWN = 0.25
+
+local DEFAULT_GRAVITY = workspace.Gravity
+local MIN_GRAVITY = 20
+local MAX_GRAVITY = 300
+local STEP_GRAVITY = 15
+
+local DEFAULT_FOV = workspace.CurrentCamera and workspace.CurrentCamera.FieldOfView or 70
+local MIN_FOV = 60
+local MAX_FOV = 120
+local STEP_FOV = 5
+
 local state = {
+	-- Di chuyển
 	speedEnabled = false,
 	targetSpeed = 50,
 	jumpEnabled = false,
@@ -304,17 +433,45 @@ local state = {
 	flyEnabled = false,
 	flySpeed = DEFAULT_FLY_SPEED,
 	noclipEnabled = false,
+	dashEnabled = false,
+	dashSpeed = DEFAULT_DASH_SPEED,
+	noEnergyEnabled = false,
+	gravityEnabled = false,
+	targetGravity = 75,
+
+	-- Vật phẩm & Cày Level
 	autoFruitEnabled = false,
+	autoCollectEnabled = false,
+	fruitEspEnabled = false,
+	autoFarmEnabled = false,
+	autoQuestEnabled = true,
+	autoEquipEnabled = true,
+	farmHeight = DEFAULT_FARM_HEIGHT,
+
+	-- Tiện ích
+	playerEspEnabled = false,
+	fullbrightEnabled = false,
+	antiAfkEnabled = false,
+	fovValue = DEFAULT_FOV,
+	selectedTargetPlayer = nil,
+	savedCFrame = nil,
+
+	-- Cài đặt
 	keepOnRespawn = true,
 	clampToScreen = true,
+	fpsBoostEnabled = false,
 	minimized = false,
 	activeTab = "movement",
 }
+
+local isAlive = true
+local connections = {}
 
 local walkSpeedConn = nil
 local jumpPowerConn = nil
 local flyRenderConn = nil
 local noclipSteppedConn = nil
+local antiAfkConn = nil
 local noclipCachedParts = {}
 
 local flyAttachment = nil
@@ -322,9 +479,35 @@ local flyLinearVel = nil
 local flyAlignOri = nil
 
 local localLastTeleport = 0
+local lastDashTime = 0
+local lastFarmAttackTime = 0
+local lastQuestTryTime = 0
+local clientEnergyMaxCache = {}
 local fruitRemote = ReplicatedStorage:WaitForChild("FruitTeleportEvent", 2)
 
+-- Lưu trạng thái gốc của Lighting để khôi phục khi tắt Fullbright
+local origLighting = {
+	Brightness = Lighting.Brightness,
+	ClockTime = Lighting.ClockTime,
+	FogEnd = Lighting.FogEnd,
+	GlobalShadows = Lighting.GlobalShadows,
+	Ambient = Lighting.Ambient,
+	OutdoorAmbient = Lighting.OutdoorAmbient,
+}
+
+-- Lưu trữ ESP
+local fruitEspObjects = {} -- [Instance] = { Highlight, Billboard, Label }
+local playerEspObjects = {} -- [Player] = { Highlight, Billboard, Label }
+local fpsBoostOrig = {} -- [Instance] = original value
+
 local uiRefs = {}
+
+local function trackConn(conn)
+	if conn then
+		table.insert(connections, conn)
+	end
+	return conn
+end
 
 local function syncMiniIndicator()
 	if uiRefs.miniDot then
@@ -333,7 +516,17 @@ local function syncMiniIndicator()
 			or state.infJumpEnabled
 			or state.flyEnabled
 			or state.noclipEnabled
+			or state.dashEnabled
+			or state.noEnergyEnabled
+			or state.gravityEnabled
 			or state.autoFruitEnabled
+			or state.autoCollectEnabled
+			or state.autoFarmEnabled
+			or state.fruitEspEnabled
+			or state.playerEspEnabled
+			or state.fullbrightEnabled
+			or state.antiAfkEnabled
+			or state.fpsBoostEnabled
 		uiRefs.miniDot.BackgroundColor3 = active and uiRefs.accentColor or uiRefs.mutedColor
 	end
 end
@@ -352,7 +545,7 @@ local function getCharacterParts(character)
 end
 
 -- ==========================================
--- LOGIC WALKSPEED & JUMPPOWER
+-- LOGIC WALKSPEED, JUMPPOWER & GRAVITY
 -- ==========================================
 local function bindHumanoid(humanoid)
 	if walkSpeedConn then
@@ -377,13 +570,13 @@ local function bindHumanoid(humanoid)
 	end
 
 	walkSpeedConn = humanoid:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
-		if state.speedEnabled and humanoid.Parent and humanoid.WalkSpeed ~= state.targetSpeed then
+		if isAlive and state.speedEnabled and humanoid.Parent and humanoid.WalkSpeed ~= state.targetSpeed then
 			humanoid.WalkSpeed = state.targetSpeed
 		end
 	end)
 
 	jumpPowerConn = humanoid:GetPropertyChangedSignal("JumpPower"):Connect(function()
-		if state.jumpEnabled and humanoid.Parent and humanoid.JumpPower ~= state.targetJump then
+		if isAlive and state.jumpEnabled and humanoid.Parent and humanoid.JumpPower ~= state.targetJump then
 			humanoid.UseJumpPower = true
 			humanoid.JumpPower = state.targetJump
 		end
@@ -392,10 +585,6 @@ end
 
 local function applySpeed()
 	local _, humanoid = getCharacterParts()
-	if not humanoid then
-		local char = player.Character or player.CharacterAdded:Wait()
-		humanoid = char:WaitForChild("Humanoid", 5)
-	end
 	if not humanoid then
 		return
 	end
@@ -415,10 +604,6 @@ end
 local function applyJump()
 	local _, humanoid = getCharacterParts()
 	if not humanoid then
-		local char = player.Character or player.CharacterAdded:Wait()
-		humanoid = char:WaitForChild("Humanoid", 5)
-	end
-	if not humanoid then
 		return
 	end
 
@@ -435,18 +620,33 @@ local function applyJump()
 	end
 end
 
+local function applyGravity()
+	if state.gravityEnabled then
+		workspace.Gravity = state.targetGravity
+	else
+		workspace.Gravity = DEFAULT_GRAVITY
+	end
+end
+
+local function applyFov()
+	local camera = workspace.CurrentCamera
+	if camera then
+		camera.FieldOfView = state.fovValue
+	end
+end
+
 -- ==========================================
 -- LOGIC NHẢY VÔ HẠN (INFINITE JUMP)
 -- ==========================================
-UserInputService.JumpRequest:Connect(function()
-	if not state.infJumpEnabled or state.flyEnabled then
+trackConn(UserInputService.JumpRequest:Connect(function()
+	if not isAlive or not state.infJumpEnabled or state.flyEnabled then
 		return
 	end
 	local _, humanoid = getCharacterParts()
 	if humanoid and humanoid.Health > 0 then
 		humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
 	end
-end)
+end))
 
 -- ==========================================
 -- LOGIC BAY (FLY - HỖ TRỢ MOBILE & PC)
@@ -508,7 +708,7 @@ local function startFly()
 	flyAlignOri.Parent = rootPart
 
 	flyRenderConn = RunService.RenderStepped:Connect(function()
-		if not state.flyEnabled then
+		if not isAlive or not state.flyEnabled then
 			stopFly()
 			return
 		end
@@ -589,7 +789,7 @@ end
 local function startNoclip()
 	stopNoclip()
 	noclipSteppedConn = RunService.Stepped:Connect(function()
-		if not state.noclipEnabled then
+		if not isAlive or not state.noclipEnabled then
 			stopNoclip()
 			return
 		end
@@ -615,6 +815,623 @@ local function applyNoclip()
 end
 
 -- ==========================================
+-- LOGIC LƯỚT KHÔNG TỐN NĂNG LƯỢNG (DASH)
+-- ==========================================
+local function performDash()
+	if not isAlive or not state.dashEnabled then
+		return
+	end
+	local now = os.clock()
+	if (now - lastDashTime) < DASH_COOLDOWN then
+		return
+	end
+
+	local _, humanoid, rootPart = getCharacterParts()
+	local camera = workspace.CurrentCamera
+	if not humanoid or not rootPart or not camera or humanoid.Health <= 0 then
+		return
+	end
+
+	lastDashTime = now
+
+	local dir = humanoid.MoveDirection
+	if dir.Magnitude < 0.05 then
+		local look = camera.CFrame.LookVector
+		dir = Vector3.new(look.X, 0, look.Z)
+	end
+	if dir.Magnitude < 0.01 then
+		return
+	end
+	dir = dir.Unit
+
+	local dashAtt = Instance.new("Attachment")
+	dashAtt.Name = "CustomDashAttachment"
+	dashAtt.Parent = rootPart
+
+	local dashVel = Instance.new("LinearVelocity")
+	dashVel.Name = "CustomDashVelocity"
+	dashVel.Attachment0 = dashAtt
+	dashVel.RelativeTo = Enum.ActuatorRelativeTo.World
+	dashVel.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+	dashVel.PrimaryTangentAxis = Vector3.new(1, 0, 0)
+	dashVel.SecondaryTangentAxis = Vector3.new(0, 0, 1)
+	dashVel.MaxForce = math.huge
+	dashVel.PlaneVelocity = Vector2.new(dir.X * state.dashSpeed, dir.Z * state.dashSpeed)
+	dashVel.Parent = rootPart
+
+	task.delay(DASH_DURATION, function()
+		if dashVel and dashVel.Parent then dashVel:Destroy() end
+		if dashAtt and dashAtt.Parent then dashAtt:Destroy() end
+	end)
+end
+
+-- ==========================================
+-- LOGIC GIỮ ĐẦY NĂNG LƯỢNG (STAMINA / ENERGY)
+-- ==========================================
+local CLIENT_ENERGY_NAMES = { energy = true, stamina = true, nangluong = true, ["năng lượng"] = true }
+local CLIENT_MAX_ENERGY_NAMES = { maxenergy = true, maxstamina = true, maxnangluong = true }
+
+local function refillEnergyClient()
+	local containers = { player, player.Character }
+	for _, container in ipairs(containers) do
+		if container then
+			for _, desc in ipairs(container:GetDescendants()) do
+				if desc:IsA("NumberValue") or desc:IsA("IntValue") then
+					local lower = string.lower(desc.Name)
+					if CLIENT_ENERGY_NAMES[lower] then
+						local maxVal = nil
+						if desc.Parent then
+							for _, sib in ipairs(desc.Parent:GetChildren()) do
+								if (sib:IsA("NumberValue") or sib:IsA("IntValue")) and CLIENT_MAX_ENERGY_NAMES[string.lower(sib.Name)] then
+									maxVal = sib.Value
+									break
+								end
+							end
+						end
+						if not maxVal then
+							if not clientEnergyMaxCache[desc] or desc.Value > clientEnergyMaxCache[desc] then
+								clientEnergyMaxCache[desc] = desc.Value
+							end
+							maxVal = clientEnergyMaxCache[desc]
+						end
+						if maxVal and desc.Value < maxVal then
+							desc.Value = maxVal
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+local function applyNoEnergy()
+	if fruitRemote then
+		fruitRemote:FireServer("no_energy", state.noEnergyEnabled)
+	end
+	if state.noEnergyEnabled then
+		refillEnergyClient()
+	end
+end
+
+local function syncDashButton()
+	if uiRefs.dashFloatBtn then
+		uiRefs.dashFloatBtn.Visible = state.dashEnabled
+	end
+end
+
+-- ==========================================
+-- LOGIC FULLBRIGHT, ANTI-AFK & FPS BOOST
+-- ==========================================
+local function applyFullbright()
+	if state.fullbrightEnabled then
+		Lighting.Brightness = 2
+		Lighting.ClockTime = 14
+		Lighting.FogEnd = 100000
+		Lighting.GlobalShadows = false
+		Lighting.Ambient = Color3.fromRGB(200, 200, 200)
+		Lighting.OutdoorAmbient = Color3.fromRGB(200, 200, 200)
+	else
+		Lighting.Brightness = origLighting.Brightness
+		Lighting.ClockTime = origLighting.ClockTime
+		Lighting.FogEnd = origLighting.FogEnd
+		Lighting.GlobalShadows = origLighting.GlobalShadows
+		Lighting.Ambient = origLighting.Ambient
+		Lighting.OutdoorAmbient = origLighting.OutdoorAmbient
+	end
+end
+
+local function applyAntiAfk()
+	if antiAfkConn then
+		antiAfkConn:Disconnect()
+		antiAfkConn = nil
+	end
+	if state.antiAfkEnabled and VirtualUser then
+		antiAfkConn = player.Idled:Connect(function()
+			pcall(function()
+				VirtualUser:CaptureController()
+				VirtualUser:ClickButton2(Vector2.new(0, 0))
+			end)
+		end)
+	end
+end
+
+local function applyFpsBoost()
+	if state.fpsBoostEnabled then
+		fpsBoostOrig.GlobalShadows = Lighting.GlobalShadows
+		Lighting.GlobalShadows = false
+		for _, obj in ipairs(workspace:GetDescendants()) do
+			if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Smoke") or obj:IsA("Fire") or obj:IsA("Sparkles") then
+				if fpsBoostOrig[obj] == nil then
+					fpsBoostOrig[obj] = obj.Enabled
+				end
+				obj.Enabled = false
+			end
+		end
+	else
+		if fpsBoostOrig.GlobalShadows ~= nil then
+			Lighting.GlobalShadows = fpsBoostOrig.GlobalShadows
+			fpsBoostOrig.GlobalShadows = nil
+		end
+		for obj, origEnabled in pairs(fpsBoostOrig) do
+			if typeof(obj) == "Instance" and obj.Parent then
+				pcall(function()
+					obj.Enabled = origEnabled
+				end)
+			end
+		end
+		table.clear(fpsBoostOrig)
+	end
+end
+
+-- ==========================================
+-- LOGIC ESP (TRÁI CÂY & NGƯỜI CHƠI)
+-- ==========================================
+local espFolder = Instance.new("Folder")
+espFolder.Name = "CustomMenuESP"
+espFolder.Parent = playerGui
+
+local function makeBillboard(adornee, textColor)
+	local bb = Instance.new("BillboardGui")
+	bb.AlwaysOnTop = true
+	bb.Size = UDim2.new(0, 140, 0, 26)
+	bb.StudsOffset = Vector3.new(0, 2.8, 0)
+	bb.Adornee = adornee
+	bb.Parent = espFolder
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, 0, 1, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.TextColor3 = textColor
+	lbl.TextStrokeTransparency = 0.25
+	lbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 11
+	lbl.Text = ""
+	lbl.Parent = bb
+
+	return bb, lbl
+end
+
+local function makeHighlight(target, fillColor, outlineColor)
+	local hl = Instance.new("Highlight")
+	hl.FillColor = fillColor
+	hl.OutlineColor = outlineColor
+	hl.FillTransparency = 0.65
+	hl.OutlineTransparency = 0.1
+	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	hl.Adornee = target
+	hl.Parent = espFolder
+	return hl
+end
+
+local function clearFruitEsp()
+	for obj, data in pairs(fruitEspObjects) do
+		if data.Highlight then data.Highlight:Destroy() end
+		if data.Billboard then data.Billboard:Destroy() end
+		fruitEspObjects[obj] = nil
+	end
+end
+
+local function clearPlayerEsp()
+	for plr, data in pairs(playerEspObjects) do
+		if data.Highlight then data.Highlight:Destroy() end
+		if data.Billboard then data.Billboard:Destroy() end
+		playerEspObjects[plr] = nil
+	end
+end
+
+local function getAdorneePart(item)
+	if item:IsA("BasePart") then
+		return item
+	elseif item:IsA("Tool") then
+		return item:FindFirstChild("Handle") or item:FindFirstChildWhichIsA("BasePart", true)
+	elseif item:IsA("Model") then
+		return item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart", true)
+	end
+	return nil
+end
+
+local function updateFruitEsp(rootPart)
+	if not state.fruitEspEnabled then
+		if next(fruitEspObjects) ~= nil then
+			clearFruitEsp()
+		end
+		return 0
+	end
+
+	local fruits = collectFruits()
+	local activeSet = {}
+
+	for _, item in ipairs(fruits) do
+		local adornee = getAdorneePart(item)
+		local pos = getItemPosition(item)
+		if adornee and pos then
+			activeSet[item] = true
+			local data = fruitEspObjects[item]
+			if not data then
+				local hl = makeHighlight(item, Color3.fromRGB(255, 196, 61), Color3.fromRGB(255, 232, 120))
+				local bb, lbl = makeBillboard(adornee, Color3.fromRGB(255, 214, 92))
+				data = { Highlight = hl, Billboard = bb, Label = lbl }
+				fruitEspObjects[item] = data
+			else
+				data.Billboard.Adornee = adornee
+			end
+
+			local distText = ""
+			if rootPart then
+				distText = string.format(" [%.0fm]", (pos - rootPart.Position).Magnitude)
+			end
+			data.Label.Text = item.Name .. distText
+		end
+	end
+
+	for obj, data in pairs(fruitEspObjects) do
+		if not activeSet[obj] or not obj:IsDescendantOf(workspace) then
+			if data.Highlight then data.Highlight:Destroy() end
+			if data.Billboard then data.Billboard:Destroy() end
+			fruitEspObjects[obj] = nil
+		end
+	end
+
+	return #fruits
+end
+
+local function updatePlayerEsp(rootPart)
+	if not state.playerEspEnabled then
+		if next(playerEspObjects) ~= nil then
+			clearPlayerEsp()
+		end
+		return
+	end
+
+	local activeSet = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player and plr.Character then
+			local otherRoot = plr.Character:FindFirstChild("HumanoidRootPart")
+			local otherHum = plr.Character:FindFirstChildOfClass("Humanoid")
+			if otherRoot and otherHum and otherHum.Health > 0 then
+				activeSet[plr] = true
+				local data = playerEspObjects[plr]
+				if not data then
+					local hl = makeHighlight(plr.Character, Color3.fromRGB(72, 132, 244), Color3.fromRGB(165, 200, 255))
+					local bb, lbl = makeBillboard(otherRoot, Color3.fromRGB(185, 215, 255))
+					data = { Highlight = hl, Billboard = bb, Label = lbl }
+					playerEspObjects[plr] = data
+				else
+					data.Highlight.Adornee = plr.Character
+					data.Billboard.Adornee = otherRoot
+				end
+
+				local distText = ""
+				if rootPart then
+					distText = string.format(" [%.0fm]", (otherRoot.Position - rootPart.Position).Magnitude)
+				end
+				data.Label.Text = plr.DisplayName .. distText
+			end
+		end
+	end
+
+	for plr, data in pairs(playerEspObjects) do
+		if not activeSet[plr] or plr.Parent ~= Players then
+			if data.Highlight then data.Highlight:Destroy() end
+			if data.Billboard then data.Billboard:Destroy() end
+			playerEspObjects[plr] = nil
+		end
+	end
+end
+
+-- ==========================================
+-- TỰ NHẶT TRÁI (PROXIMITY PROMPT)
+-- ==========================================
+local function tryAutoCollectFruits(rootPart)
+	if not rootPart then
+		return
+	end
+	for _, item in ipairs(collectFruits()) do
+		local pos = getItemPosition(item)
+		if pos and (pos - rootPart.Position).Magnitude <= FRUIT_CONFIG.AUTO_COLLECT_DISTANCE then
+			if fruitRemote then
+				fruitRemote:FireServer("collect_fruit", item)
+			else
+				local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
+				if prompt and prompt.Enabled then
+					pcall(function()
+						prompt:InputHoldBegin()
+						task.wait(math.min(prompt.HoldDuration or 0, 0.15))
+						prompt:InputHoldEnd()
+					end)
+				end
+			end
+		end
+	end
+end
+
+-- ==========================================
+-- LOGIC TỰ CÀY LEVEL (AUTO FARM NPC / QUÁI)
+-- ==========================================
+local function collectEnemies()
+	local seen = {}
+	local enemies = {}
+
+	local function addEnemy(obj)
+		if obj and not seen[obj] and obj:IsA("Model") and obj:IsDescendantOf(workspace) then
+			if not Players:GetPlayerFromCharacter(obj) then
+				local hum = obj:FindFirstChildOfClass("Humanoid")
+				local root = obj:FindFirstChild("HumanoidRootPart") or obj.PrimaryPart
+				if hum and root and hum.Health > 0 then
+					seen[obj] = true
+					table.insert(enemies, { Model = obj, Humanoid = hum, Root = root })
+				end
+			end
+		end
+	end
+
+	if FARM_CONFIG.ENEMY_TAG and FARM_CONFIG.ENEMY_TAG ~= "" then
+		for _, tagged in ipairs(CollectionService:GetTagged(FARM_CONFIG.ENEMY_TAG)) do
+			addEnemy(tagged)
+		end
+	end
+
+	for _, folderName in ipairs(FARM_CONFIG.ENEMY_FOLDERS) do
+		local folder = workspace:FindFirstChild(folderName)
+		if folder then
+			for _, child in ipairs(folder:GetChildren()) do
+				addEnemy(child)
+			end
+		end
+	end
+
+	return enemies
+end
+
+local function findNearestEnemy(rootPart)
+	local origin = rootPart.Position
+	local nearest = nil
+	local nearestDist = math.huge
+
+	for _, data in ipairs(collectEnemies()) do
+		local dist = (data.Root.Position - origin).Magnitude
+		if dist < nearestDist then
+			nearestDist = dist
+			nearest = data
+		end
+	end
+
+	return nearest, nearestDist
+end
+
+local function equipFirstTool(char, humanoid)
+	local currentTool = char:FindFirstChildOfClass("Tool")
+	if currentTool then
+		return currentTool
+	end
+	if not state.autoEquipEnabled then
+		return nil
+	end
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	if not backpack then
+		return nil
+	end
+	local tool = backpack:FindFirstChildOfClass("Tool")
+	if tool then
+		humanoid:EquipTool(tool)
+		return tool
+	end
+	return nil
+end
+
+local function matchesQuestKeyword(text)
+	if not text or text == "" then
+		return false
+	end
+	local lower = string.lower(text)
+	for _, kw in ipairs(FARM_CONFIG.QUEST_KEYWORDS) do
+		if string.find(lower, kw, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function hasActiveQuest()
+	-- Kiểm tra các Value/Attribute phổ biến báo hiệu đang có nhiệm vụ hoạt động
+	local attrNames = { "ActiveQuest", "CurrentQuest", "QuestName", "HasQuest" }
+	for _, attr in ipairs(attrNames) do
+		local val = player:GetAttribute(attr)
+		if val == true or (typeof(val) == "string" and val ~= "") then
+			return true
+		end
+	end
+
+	local containers = { player, player:FindFirstChild("Data"), player:FindFirstChild("QuestData") }
+	for _, container in ipairs(containers) do
+		if container then
+			for _, name in ipairs({ "ActiveQuest", "CurrentQuest", "HasQuest" }) do
+				local obj = container:FindFirstChild(name)
+				if obj then
+					if obj:IsA("BoolValue") and obj.Value == true then
+						return true
+					elseif obj:IsA("StringValue") and obj.Value ~= "" then
+						return true
+					elseif obj:IsA("ObjectValue") and obj.Value ~= nil then
+						return true
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function collectQuestGivers()
+	local seen = {}
+	local list = {}
+
+	local function addGiver(obj, promptOverride)
+		if not obj or seen[obj] or not obj:IsDescendantOf(workspace) then
+			return
+		end
+		if Players:GetPlayerFromCharacter(obj) then
+			return
+		end
+		local prompt = promptOverride or obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if not prompt or not prompt.Enabled then
+			return
+		end
+		local pos = getItemPosition(obj)
+		if not pos then
+			return
+		end
+		seen[obj] = true
+		table.insert(list, { Instance = obj, Prompt = prompt, Position = pos })
+	end
+
+	if FARM_CONFIG.QUEST_TAG and FARM_CONFIG.QUEST_TAG ~= "" then
+		for _, tagged in ipairs(CollectionService:GetTagged(FARM_CONFIG.QUEST_TAG)) do
+			addGiver(tagged)
+		end
+	end
+
+	for _, folderName in ipairs(FARM_CONFIG.QUEST_FOLDERS) do
+		local folder = workspace:FindFirstChild(folderName)
+		if folder then
+			for _, child in ipairs(folder:GetChildren()) do
+				addGiver(child)
+			end
+		end
+	end
+
+	-- Quét dự phòng các ProximityPrompt có từ khóa nhiệm vụ trong Workspace
+	if #list == 0 then
+		for _, desc in ipairs(workspace:GetDescendants()) do
+			if desc:IsA("ProximityPrompt") and desc.Enabled then
+				if matchesQuestKeyword(desc.ActionText) or matchesQuestKeyword(desc.ObjectText) then
+					local model = desc:FindFirstAncestorOfClass("Model") or desc.Parent
+					if model then
+						addGiver(model, desc)
+					end
+				end
+			end
+		end
+	end
+
+	return list
+end
+
+local function tryAcceptNearestQuest(char, rootPart)
+	local now = os.clock()
+	if (now - lastQuestTryTime) < FARM_CONFIG.QUEST_RETRY_COOLDOWN then
+		return false
+	end
+	if hasActiveQuest() then
+		return false
+	end
+
+	local givers = collectQuestGivers()
+	if #givers == 0 then
+		return false
+	end
+
+	local nearest = nil
+	local nearestDist = math.huge
+	for _, g in ipairs(givers) do
+		local dist = (g.Position - rootPart.Position).Magnitude
+		if dist < nearestDist then
+			nearestDist = dist
+			nearest = g
+		end
+	end
+
+	if not nearest then
+		return false
+	end
+
+	lastQuestTryTime = now
+	rootPart.AssemblyLinearVelocity = Vector3.zero
+	char:PivotTo(CFrame.new(nearest.Position + Vector3.new(0, 3, 3), nearest.Position))
+	if uiRefs.farmStatusLabel then
+		uiRefs.farmStatusLabel.Text = "Đang nhận nhiệm vụ: " .. nearest.Instance.Name
+	end
+
+	task.wait(0.15)
+	pcall(function()
+		nearest.Prompt:InputHoldBegin()
+		task.wait(math.min(nearest.Prompt.HoldDuration or 0, 0.25))
+		nearest.Prompt:InputHoldEnd()
+	end)
+	return true
+end
+
+local function stepAutoFarm()
+	if not isAlive or not state.autoFarmEnabled then
+		return
+	end
+	local char, humanoid, rootPart = getCharacterParts()
+	if not char or not humanoid or not rootPart or humanoid.Health <= 0 then
+		if uiRefs.farmStatusLabel then
+			uiRefs.farmStatusLabel.Text = "Cày Level: Chờ nhân vật..."
+		end
+		return
+	end
+
+	-- Tự nhận nhiệm vụ trước khi đi đánh quái
+	if state.autoQuestEnabled and tryAcceptNearestQuest(char, rootPart) then
+		return
+	end
+
+	local target = findNearestEnemy(rootPart)
+	if not target then
+		if uiRefs.farmStatusLabel then
+			uiRefs.farmStatusLabel.Text = "Cày Level: Không thấy quái"
+		end
+		return
+	end
+
+	local targetPos = target.Root.Position
+	local standPos = targetPos + Vector3.new(0, state.farmHeight, 0)
+	rootPart.AssemblyLinearVelocity = Vector3.zero
+	char:PivotTo(CFrame.lookAt(standPos, targetPos))
+
+	local tool = equipFirstTool(char, humanoid)
+	local now = os.clock()
+	if tool and (now - lastFarmAttackTime) >= FARM_CONFIG.ATTACK_COOLDOWN then
+		lastFarmAttackTime = now
+		pcall(function()
+			tool:Activate()
+		end)
+	end
+
+	if uiRefs.farmStatusLabel then
+		uiRefs.farmStatusLabel.Text = string.format(
+			"Đang đánh: %s (%.0f/%.0f)",
+			target.Model.Name,
+			target.Humanoid.Health,
+			target.Humanoid.MaxHealth
+		)
+	end
+end
+
+-- ==========================================
 -- ĐỒNG BỘ KHI HỒI SINH
 -- ==========================================
 if player.Character then
@@ -622,7 +1439,10 @@ if player.Character then
 	bindHumanoid(humanoid)
 end
 
-player.CharacterAdded:Connect(function(char)
+trackConn(player.CharacterAdded:Connect(function(char)
+	if not isAlive then
+		return
+	end
 	stopFly()
 	table.clear(noclipCachedParts)
 
@@ -635,6 +1455,7 @@ player.CharacterAdded:Connect(function(char)
 
 	if state.keepOnRespawn then
 		bindHumanoid(humanoid)
+		applyGravity()
 		if state.flyEnabled then
 			task.defer(startFly)
 		end
@@ -647,26 +1468,32 @@ player.CharacterAdded:Connect(function(char)
 		state.infJumpEnabled = false
 		state.flyEnabled = false
 		state.noclipEnabled = false
+		state.dashEnabled = false
+		state.noEnergyEnabled = false
+		state.autoFarmEnabled = false
+		state.gravityEnabled = false
+		syncDashButton()
+		applyNoEnergy()
 
 		stopFly()
 		stopNoclip()
-		if walkSpeedConn then
-			walkSpeedConn:Disconnect()
-			walkSpeedConn = nil
-		end
-		if jumpPowerConn then
-			jumpPowerConn:Disconnect()
-			jumpPowerConn = nil
-		end
+		applyGravity()
+		if walkSpeedConn then walkSpeedConn:Disconnect(); walkSpeedConn = nil end
+		if jumpPowerConn then jumpPowerConn:Disconnect(); jumpPowerConn = nil end
 
 		if uiRefs.speedCheckbox then uiRefs.speedCheckbox.Set(false) end
 		if uiRefs.jumpCheckbox then uiRefs.jumpCheckbox.Set(false) end
 		if uiRefs.infJumpCheckbox then uiRefs.infJumpCheckbox.Set(false) end
 		if uiRefs.flyCheckbox then uiRefs.flyCheckbox.Set(false) end
 		if uiRefs.noclipCheckbox then uiRefs.noclipCheckbox.Set(false) end
+		if uiRefs.dashCheckbox then uiRefs.dashCheckbox.Set(false) end
+		if uiRefs.noEnergyCheckbox then uiRefs.noEnergyCheckbox.Set(false) end
+		if uiRefs.autoFarmCheckbox then uiRefs.autoFarmCheckbox.Set(false) end
+		if uiRefs.farmStatusLabel then uiRefs.farmStatusLabel.Text = "Cày Level: Đang tắt" end
+		if uiRefs.gravityCheckbox then uiRefs.gravityCheckbox.Set(false) end
 		syncMiniIndicator()
 	end
-end)
+end))
 
 -- ==========================================
 -- BẢNG MÀU TỐI GIẢN
@@ -678,6 +1505,7 @@ local THEME = {
 	SurfaceHover = Color3.fromRGB(40, 45, 55),
 	Line = Color3.fromRGB(46, 51, 62),
 	Accent = Color3.fromRGB(72, 132, 244),
+	Danger = Color3.fromRGB(214, 84, 84),
 	Text = Color3.fromRGB(236, 239, 244),
 	TextMuted = Color3.fromRGB(142, 150, 166),
 }
@@ -685,8 +1513,8 @@ local THEME = {
 uiRefs.accentColor = THEME.Accent
 uiRefs.mutedColor = THEME.TextMuted
 
-local MENU_WIDTH = 264
-local MENU_HEIGHT = 270
+local MENU_WIDTH = 286
+local MENU_HEIGHT = 292
 
 -- ==========================================
 -- HÀM DỰNG COMPONENT UI
@@ -823,7 +1651,7 @@ local function createNumberRow(parent, labelText, initialValue, minVal, maxVal, 
 	inputBox.Position = UDim2.new(1, -82, 0.5, -12)
 	inputBox.BackgroundColor3 = THEME.Surface
 	inputBox.BorderSizePixel = 0
-	inputBox.Text = tostring(currentVal)
+	inputBox.Text = tostring(math.floor(currentVal + 0.5))
 	inputBox.TextColor3 = THEME.Text
 	inputBox.Font = Enum.Font.GothamMedium
 	inputBox.TextSize = 12
@@ -881,28 +1709,28 @@ local function createNumberRow(parent, labelText, initialValue, minVal, maxVal, 
 	}
 end
 
-local function createFlatButton(parent, text, layoutOrder, onClick)
+local function createFlatButton(parent, text, layoutOrder, onClick, isDanger)
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.new(1, 0, 0, 26)
 	btn.BackgroundColor3 = THEME.Surface
 	btn.BorderSizePixel = 0
 	btn.Text = text
-	btn.TextColor3 = THEME.TextMuted
+	btn.TextColor3 = isDanger and THEME.Danger or THEME.TextMuted
 	btn.Font = Enum.Font.GothamMedium
 	btn.TextSize = 11
 	btn.AutoButtonColor = false
 	btn.LayoutOrder = layoutOrder or 1
 	btn.Parent = parent
 	addCorner(btn, 6)
-	addStroke(btn, THEME.Line, 1)
+	addStroke(btn, isDanger and THEME.Danger or THEME.Line, 1)
 
 	btn.MouseEnter:Connect(function()
 		btn.BackgroundColor3 = THEME.SurfaceHover
-		btn.TextColor3 = THEME.Text
+		btn.TextColor3 = isDanger and Color3.fromRGB(255, 130, 130) or THEME.Text
 	end)
 	btn.MouseLeave:Connect(function()
 		btn.BackgroundColor3 = THEME.Surface
-		btn.TextColor3 = THEME.TextMuted
+		btn.TextColor3 = isDanger and THEME.Danger or THEME.TextMuted
 	end)
 	if onClick then
 		btn.Activated:Connect(onClick)
@@ -919,6 +1747,22 @@ local function createSectionDivider(parent, layoutOrder)
 	div.LayoutOrder = layoutOrder
 	div.Parent = parent
 	return div
+end
+
+local function createInfoLabel(parent, text, layoutOrder, height)
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -6, 0, height or 18)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = text
+	lbl.TextColor3 = THEME.TextMuted
+	lbl.Font = Enum.Font.Gotham
+	lbl.TextSize = 11
+	lbl.TextWrapped = (height or 18) > 20
+	lbl.TextTruncate = Enum.TextTruncate.AtEnd
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.LayoutOrder = layoutOrder or 1
+	lbl.Parent = parent
+	return lbl
 end
 
 -- ==========================================
@@ -951,7 +1795,7 @@ header.Active = true
 header.Parent = mainFrame
 
 local titleLabel = Instance.new("TextLabel")
-titleLabel.Size = UDim2.new(1, -44, 1, 0)
+titleLabel.Size = UDim2.new(1, -72, 1, 0)
 titleLabel.Position = UDim2.new(0, 10, 0, 0)
 titleLabel.BackgroundTransparency = 1
 titleLabel.Text = "Menu"
@@ -964,7 +1808,7 @@ titleLabel.Parent = header
 local minimizeBtn = Instance.new("TextButton")
 minimizeBtn.Name = "MinimizeButton"
 minimizeBtn.Size = UDim2.new(0, 24, 0, 20)
-minimizeBtn.Position = UDim2.new(1, -30, 0.5, -10)
+minimizeBtn.Position = UDim2.new(1, -58, 0.5, -10)
 minimizeBtn.BackgroundColor3 = THEME.Surface
 minimizeBtn.BorderSizePixel = 0
 minimizeBtn.Text = "—"
@@ -975,6 +1819,20 @@ minimizeBtn.AutoButtonColor = false
 minimizeBtn.Parent = header
 addCorner(minimizeBtn, 5)
 
+local closeBtn = Instance.new("TextButton")
+closeBtn.Name = "CloseButton"
+closeBtn.Size = UDim2.new(0, 24, 0, 20)
+closeBtn.Position = UDim2.new(1, -30, 0.5, -10)
+closeBtn.BackgroundColor3 = THEME.Surface
+closeBtn.BorderSizePixel = 0
+closeBtn.Text = "×"
+closeBtn.TextColor3 = THEME.TextMuted
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 13
+closeBtn.AutoButtonColor = false
+closeBtn.Parent = header
+addCorner(closeBtn, 5)
+
 minimizeBtn.MouseEnter:Connect(function()
 	minimizeBtn.BackgroundColor3 = THEME.SurfaceHover
 	minimizeBtn.TextColor3 = THEME.Text
@@ -982,6 +1840,15 @@ end)
 minimizeBtn.MouseLeave:Connect(function()
 	minimizeBtn.BackgroundColor3 = THEME.Surface
 	minimizeBtn.TextColor3 = THEME.TextMuted
+end)
+
+closeBtn.MouseEnter:Connect(function()
+	closeBtn.BackgroundColor3 = THEME.Danger
+	closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+end)
+closeBtn.MouseLeave:Connect(function()
+	closeBtn.BackgroundColor3 = THEME.Surface
+	closeBtn.TextColor3 = THEME.TextMuted
 end)
 
 local topDivider = Instance.new("Frame")
@@ -1085,9 +1952,10 @@ local function createTab(id, title, order, totalTabs)
 	return page
 end
 
-local movementPage = createTab("movement", "Di chuyển", 1, 3)
-local itemsPage = createTab("items", "Vật phẩm", 2, 3)
-local settingsPage = createTab("settings", "Cài đặt", 3, 3)
+local movementPage = createTab("movement", "Di chuyển", 1, 4)
+local itemsPage = createTab("items", "Vật phẩm", 2, 4)
+local utilityPage = createTab("utility", "Tiện ích", 3, 4)
+local settingsPage = createTab("settings", "Cài đặt", 4, 4)
 
 -- ==========================================
 -- TAB 1: DI CHUYỂN
@@ -1145,7 +2013,40 @@ end)
 
 createSectionDivider(movementPage, 11)
 
-createFlatButton(movementPage, "Đặt lại tất cả di chuyển", 12, function()
+uiRefs.dashCheckbox = createCheckbox(movementPage, "Lướt không tốn năng lượng", state.dashEnabled, 12, function(isOn)
+	state.dashEnabled = isOn
+	syncDashButton()
+	syncMiniIndicator()
+end)
+
+local dashSpeedRow = createNumberRow(movementPage, "Tốc độ lướt", state.dashSpeed, MIN_DASH_SPEED, MAX_DASH_SPEED, STEP_DASH_SPEED, 13, function(val)
+	state.dashSpeed = val
+end)
+
+uiRefs.noEnergyCheckbox = createCheckbox(movementPage, "Giữ đầy Năng lượng (Stamina)", state.noEnergyEnabled, 14, function(isOn)
+	state.noEnergyEnabled = isOn
+	applyNoEnergy()
+	syncMiniIndicator()
+end)
+
+createSectionDivider(movementPage, 15)
+
+uiRefs.gravityCheckbox = createCheckbox(movementPage, "Tùy chỉnh trọng lực", state.gravityEnabled, 16, function(isOn)
+	state.gravityEnabled = isOn
+	applyGravity()
+	syncMiniIndicator()
+end)
+
+local gravityRow = createNumberRow(movementPage, "Trọng lực", state.targetGravity, MIN_GRAVITY, MAX_GRAVITY, STEP_GRAVITY, 17, function(val)
+	state.targetGravity = val
+	if state.gravityEnabled then
+		applyGravity()
+	end
+end)
+
+createSectionDivider(movementPage, 18)
+
+createFlatButton(movementPage, "Đặt lại tất cả di chuyển", 19, function()
 	state.speedEnabled = false
 	state.targetSpeed = 50
 	state.jumpEnabled = false
@@ -1154,6 +2055,11 @@ createFlatButton(movementPage, "Đặt lại tất cả di chuyển", 12, functi
 	state.flyEnabled = false
 	state.flySpeed = DEFAULT_FLY_SPEED
 	state.noclipEnabled = false
+	state.dashEnabled = false
+	state.dashSpeed = DEFAULT_DASH_SPEED
+	state.noEnergyEnabled = false
+	state.gravityEnabled = false
+	state.targetGravity = 75
 
 	uiRefs.speedCheckbox.Set(false)
 	speedNumberRow.Set(state.targetSpeed)
@@ -1163,28 +2069,32 @@ createFlatButton(movementPage, "Đặt lại tất cả di chuyển", 12, functi
 	uiRefs.flyCheckbox.Set(false)
 	flySpeedRow.Set(state.flySpeed)
 	uiRefs.noclipCheckbox.Set(false)
+	uiRefs.dashCheckbox.Set(false)
+	dashSpeedRow.Set(state.dashSpeed)
+	uiRefs.noEnergyCheckbox.Set(false)
+	uiRefs.gravityCheckbox.Set(false)
+	gravityRow.Set(state.targetGravity)
 
 	applySpeed()
 	applyJump()
 	applyFly()
 	applyNoclip()
+	syncDashButton()
+	applyNoEnergy()
+	applyGravity()
 	syncMiniIndicator()
 end)
 
 -- ==========================================
 -- TAB 2: VẬT PHẨM (TỰ ĐỘNG CHỌN SERVER HOẶC CLIENT)
 -- ==========================================
-local fruitStatusLabel = Instance.new("TextLabel")
-fruitStatusLabel.Size = UDim2.new(1, -8, 0, 18)
-fruitStatusLabel.BackgroundTransparency = 1
-fruitStatusLabel.Text = fruitRemote and "Trạng thái: Sẵn sàng (Server)" or "Trạng thái: Sẵn sàng (Client)"
-fruitStatusLabel.TextColor3 = THEME.TextMuted
-fruitStatusLabel.Font = Enum.Font.Gotham
-fruitStatusLabel.TextSize = 11
-fruitStatusLabel.TextTruncate = Enum.TextTruncate.AtEnd
-fruitStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
-fruitStatusLabel.LayoutOrder = 3
-fruitStatusLabel.Parent = itemsPage
+local fruitStatusLabel = createInfoLabel(
+	itemsPage,
+	fruitRemote and "Trạng thái: Sẵn sàng (Server)" or "Trạng thái: Sẵn sàng (Client)",
+	5,
+	18
+)
+local fruitCountLabel = createInfoLabel(itemsPage, "Trái trên bản đồ: 0", 6, 18)
 
 local function teleportLocalToNearestFruit(isAuto)
 	local char, humanoid, rootPart = getCharacterParts()
@@ -1237,7 +2147,20 @@ autoFruitCheckbox = createCheckbox(itemsPage, "Tự dịch chuyển tới trái"
 	syncMiniIndicator()
 end)
 
-createFlatButton(itemsPage, "Dịch chuyển tới trái gần nhất", 2, function()
+createCheckbox(itemsPage, "Tự nhặt khi đứng gần trái", state.autoCollectEnabled, 2, function(isOn)
+	state.autoCollectEnabled = isOn
+	syncMiniIndicator()
+end)
+
+createCheckbox(itemsPage, "Định vị trái (Fruit ESP)", state.fruitEspEnabled, 3, function(isOn)
+	state.fruitEspEnabled = isOn
+	if not isOn then
+		clearFruitEsp()
+	end
+	syncMiniIndicator()
+end)
+
+createFlatButton(itemsPage, "Dịch chuyển tới trái gần nhất", 4, function()
 	if fruitRemote then
 		fruitRemote:FireServer("teleport_now")
 	else
@@ -1245,8 +2168,38 @@ createFlatButton(itemsPage, "Dịch chuyển tới trái gần nhất", 2, funct
 	end
 end)
 
+createSectionDivider(itemsPage, 7)
+
+local farmStatusLabel = createInfoLabel(itemsPage, "Cày Level: Đang tắt", 12, 18)
+uiRefs.farmStatusLabel = farmStatusLabel
+
+uiRefs.autoFarmCheckbox = createCheckbox(itemsPage, "Tự cày Level (Auto Farm)", state.autoFarmEnabled, 8, function(isOn)
+	state.autoFarmEnabled = isOn
+	if isOn then
+		farmStatusLabel.Text = "Cày Level: Đang tìm quái..."
+	else
+		farmStatusLabel.Text = "Cày Level: Đang tắt"
+	end
+	syncMiniIndicator()
+end)
+
+createCheckbox(itemsPage, "Tự nhận nhiệm vụ (Auto Quest)", state.autoQuestEnabled, 9, function(isOn)
+	state.autoQuestEnabled = isOn
+	if isOn then
+		lastQuestTryTime = 0
+	end
+end)
+
+createCheckbox(itemsPage, "Tự cầm vũ khí (Auto Equip)", state.autoEquipEnabled, 10, function(isOn)
+	state.autoEquipEnabled = isOn
+end)
+
+createNumberRow(itemsPage, "Độ cao né đòn", state.farmHeight, MIN_FARM_HEIGHT, MAX_FARM_HEIGHT, STEP_FARM_HEIGHT, 11, function(val)
+	state.farmHeight = val
+end)
+
 if fruitRemote then
-	fruitRemote.OnClientEvent:Connect(function(message)
+	trackConn(fruitRemote.OnClientEvent:Connect(function(message)
 		if typeof(message) == "string" then
 			fruitStatusLabel.Text = message
 			if message == "Không có quyền sử dụng" then
@@ -1255,21 +2208,169 @@ if fruitRemote then
 				syncMiniIndicator()
 			end
 		end
-	end)
-else
-	-- Vòng lặp tự dịch chuyển nội bộ khi chạy 1 file LocalScript duy nhất
-	task.spawn(function()
-		while screenGui.Parent do
-			task.wait(FRUIT_CONFIG.AUTO_SCAN_INTERVAL)
-			if state.autoFruitEnabled then
-				teleportLocalToNearestFruit(true)
-			end
-		end
-	end)
+	end))
 end
 
 -- ==========================================
--- TAB 3: CÀI ĐẶT
+-- TAB 3: TIỆN ÍCH (ESP, TELEPORT, VỊ TRÍ, ÁNH SÁNG)
+-- ==========================================
+createCheckbox(utilityPage, "Định vị người chơi (Player ESP)", state.playerEspEnabled, 1, function(isOn)
+	state.playerEspEnabled = isOn
+	if not isOn then
+		clearPlayerEsp()
+	end
+	syncMiniIndicator()
+end)
+
+createCheckbox(utilityPage, "Chế độ sáng toàn map (Fullbright)", state.fullbrightEnabled, 2, function(isOn)
+	state.fullbrightEnabled = isOn
+	applyFullbright()
+	syncMiniIndicator()
+end)
+
+createCheckbox(utilityPage, "Chống văng AFK (Anti-AFK)", state.antiAfkEnabled, 3, function(isOn)
+	state.antiAfkEnabled = isOn
+	applyAntiAfk()
+	syncMiniIndicator()
+end)
+
+local fovRow = createNumberRow(utilityPage, "Góc nhìn (FOV)", state.fovValue, MIN_FOV, MAX_FOV, STEP_FOV, 4, function(val)
+	state.fovValue = val
+	applyFov()
+end)
+
+createSectionDivider(utilityPage, 5)
+
+local targetBtn = nil
+local function getOtherPlayers()
+	local list = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player then
+			table.insert(list, plr)
+		end
+	end
+	return list
+end
+
+local function refreshTargetLabel()
+	if not targetBtn then
+		return
+	end
+	if state.selectedTargetPlayer and state.selectedTargetPlayer.Parent == Players then
+		targetBtn.Text = "Mục tiêu: " .. state.selectedTargetPlayer.DisplayName .. " (Đổi)"
+	else
+		state.selectedTargetPlayer = nil
+		targetBtn.Text = "Mục tiêu: Chưa chọn (Bấm chọn)"
+	end
+end
+
+targetBtn = createFlatButton(utilityPage, "Mục tiêu: Chưa chọn (Bấm chọn)", 6, function()
+	local others = getOtherPlayers()
+	if #others == 0 then
+		state.selectedTargetPlayer = nil
+		refreshTargetLabel()
+		return
+	end
+	local currentIdx = 0
+	for i, plr in ipairs(others) do
+		if plr == state.selectedTargetPlayer then
+			currentIdx = i
+			break
+		end
+	end
+	local nextIdx = (currentIdx % #others) + 1
+	state.selectedTargetPlayer = others[nextIdx]
+	refreshTargetLabel()
+end)
+
+local utilityStatusLabel = createInfoLabel(utilityPage, "Sẵn sàng", 10, 18)
+
+createFlatButton(utilityPage, "Dịch chuyển tới mục tiêu", 7, function()
+	local target = state.selectedTargetPlayer
+	if not target or target.Parent ~= Players then
+		utilityStatusLabel.Text = "Chưa có người chơi hợp lệ"
+		refreshTargetLabel()
+		return
+	end
+	local _, _, myRoot = getCharacterParts()
+	local targetRoot = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+	if not myRoot or not targetRoot then
+		utilityStatusLabel.Text = "Không tìm thấy nhân vật"
+		return
+	end
+	myRoot.AssemblyLinearVelocity = Vector3.zero
+	player.Character:PivotTo(targetRoot.CFrame * CFrame.new(0, 3, -3))
+	utilityStatusLabel.Text = "Đã tới gần " .. target.DisplayName
+end)
+
+createSectionDivider(utilityPage, 8)
+
+local savedPosRow = Instance.new("Frame")
+savedPosRow.Size = UDim2.new(1, 0, 0, 26)
+savedPosRow.BackgroundTransparency = 1
+savedPosRow.LayoutOrder = 9
+savedPosRow.Parent = utilityPage
+
+local savePosBtn = Instance.new("TextButton")
+savePosBtn.Size = UDim2.new(0.49, 0, 1, 0)
+savePosBtn.BackgroundColor3 = THEME.Surface
+savePosBtn.BorderSizePixel = 0
+savePosBtn.Text = "Lưu vị trí"
+savePosBtn.TextColor3 = THEME.TextMuted
+savePosBtn.Font = Enum.Font.GothamMedium
+savePosBtn.TextSize = 11
+savePosBtn.AutoButtonColor = false
+savePosBtn.Parent = savedPosRow
+addCorner(savePosBtn, 6)
+addStroke(savePosBtn, THEME.Line, 1)
+
+local loadPosBtn = Instance.new("TextButton")
+loadPosBtn.Size = UDim2.new(0.49, 0, 1, 0)
+loadPosBtn.Position = UDim2.new(0.51, 0, 0, 0)
+loadPosBtn.BackgroundColor3 = THEME.Surface
+loadPosBtn.BorderSizePixel = 0
+loadPosBtn.Text = "Về vị trí lưu"
+loadPosBtn.TextColor3 = THEME.TextMuted
+loadPosBtn.Font = Enum.Font.GothamMedium
+loadPosBtn.TextSize = 11
+loadPosBtn.AutoButtonColor = false
+loadPosBtn.Parent = savedPosRow
+addCorner(loadPosBtn, 6)
+addStroke(loadPosBtn, THEME.Line, 1)
+
+savePosBtn.Activated:Connect(function()
+	local _, _, myRoot = getCharacterParts()
+	if myRoot then
+		state.savedCFrame = myRoot.CFrame
+		utilityStatusLabel.Text = string.format(
+			"Đã lưu: %.0f, %.0f, %.0f",
+			myRoot.Position.X,
+			myRoot.Position.Y,
+			myRoot.Position.Z
+		)
+	end
+end)
+
+loadPosBtn.Activated:Connect(function()
+	local char, _, myRoot = getCharacterParts()
+	if char and myRoot and state.savedCFrame then
+		myRoot.AssemblyLinearVelocity = Vector3.zero
+		char:PivotTo(state.savedCFrame)
+		utilityStatusLabel.Text = "Đã quay về vị trí lưu"
+	else
+		utilityStatusLabel.Text = "Bạn chưa lưu vị trí nào"
+	end
+end)
+
+trackConn(Players.PlayerRemoving:Connect(function(plr)
+	if plr == state.selectedTargetPlayer then
+		state.selectedTargetPlayer = nil
+		refreshTargetLabel()
+	end
+end))
+
+-- ==========================================
+-- TAB 4: CÀI ĐẶT
 -- ==========================================
 createCheckbox(settingsPage, "Giữ cấu hình khi hồi sinh", state.keepOnRespawn, 1, function(isOn)
 	state.keepOnRespawn = isOn
@@ -1279,17 +2380,26 @@ createCheckbox(settingsPage, "Giới hạn kéo trong màn hình", state.clampTo
 	state.clampToScreen = isOn
 end)
 
-local flyHintLabel = Instance.new("TextLabel")
-flyHintLabel.Size = UDim2.new(1, -4, 0, 34)
-flyHintLabel.BackgroundTransparency = 1
-flyHintLabel.Text = "Mẹo bay: Dùng cần gạt/WASD + xoay camera. PC nhấn Space/E để lên, Ctrl/Q để xuống."
-flyHintLabel.TextColor3 = THEME.TextMuted
-flyHintLabel.Font = Enum.Font.Gotham
-flyHintLabel.TextSize = 10
-flyHintLabel.TextWrapped = true
-flyHintLabel.TextXAlignment = Enum.TextXAlignment.Left
-flyHintLabel.LayoutOrder = 3
-flyHintLabel.Parent = settingsPage
+createCheckbox(settingsPage, "Tối ưu FPS (tắt bóng & hiệu ứng)", state.fpsBoostEnabled, 3, function(isOn)
+	state.fpsBoostEnabled = isOn
+	applyFpsBoost()
+	syncMiniIndicator()
+end)
+
+createSectionDivider(settingsPage, 4)
+
+createInfoLabel(
+	settingsPage,
+	"Phím tắt PC: RightShift ẩn/hiện menu, F để Lướt.\nBay: WASD/cần gạt + xoay camera. Space/E lên, Ctrl/Q xuống.",
+	5,
+	44
+)
+
+local destroyMenu -- forward declaration
+
+createFlatButton(settingsPage, "Đóng & hủy menu hoàn toàn", 6, function()
+	destroyMenu()
+end, true)
 
 -- ==========================================
 -- NÚT THU GỌN
@@ -1329,13 +2439,39 @@ miniLabel.TextXAlignment = Enum.TextXAlignment.Left
 miniLabel.Parent = miniBtn
 
 -- ==========================================
--- KÉO THẢ MƯỢT (MOBILE + PC)
+-- NÚT LƯỚT NỔI (CHO MOBILE & KÉO THẢ ĐƯỢC)
+-- ==========================================
+local dashFloatBtn = Instance.new("TextButton")
+dashFloatBtn.Name = "DashFloatButton"
+dashFloatBtn.Size = UDim2.new(0, 68, 0, 34)
+dashFloatBtn.Position = UDim2.new(1, -110, 1, -150)
+dashFloatBtn.BackgroundColor3 = THEME.Bg
+dashFloatBtn.BorderSizePixel = 0
+dashFloatBtn.Text = "Lướt"
+dashFloatBtn.TextColor3 = THEME.Text
+dashFloatBtn.Font = Enum.Font.GothamBold
+dashFloatBtn.TextSize = 12
+dashFloatBtn.Visible = false
+dashFloatBtn.Active = true
+dashFloatBtn.AutoButtonColor = false
+dashFloatBtn.Parent = screenGui
+addCorner(dashFloatBtn, 17)
+addStroke(dashFloatBtn, THEME.Accent, 1.5)
+uiRefs.dashFloatBtn = dashFloatBtn
+
+-- ==========================================
+-- KÉO THẢ MƯỢT (MOBILE + PC, KHÔNG LỆCH TOPBAR)
 -- ==========================================
 local function makeDraggable(dragHandle, targetGui, onDragStateChanged)
 	local dragging = false
 	local dragInput = nil
 	local dragStart = nil
 	local startPos = nil
+
+	local function getInsetOffset()
+		local inset = GuiService:GetGuiInset()
+		return screenGui.IgnoreGuiInset and Vector2.zero or inset
+	end
 
 	local function updatePosition(input)
 		local delta = input.Position - dragStart
@@ -1349,8 +2485,9 @@ local function makeDraggable(dragHandle, targetGui, onDragStateChanged)
 		if state.clampToScreen then
 			local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
 			local absSize = targetGui.AbsoluteSize
+			local inset = getInsetOffset()
 			newX = math.clamp(newX, 0, math.max(0, viewport.X - absSize.X))
-			newY = math.clamp(newY, 0, math.max(0, viewport.Y - absSize.Y))
+			newY = math.clamp(newY, 0, math.max(0, viewport.Y - inset.Y - absSize.Y))
 		end
 
 		targetGui.Position = UDim2.fromOffset(newX, newY)
@@ -1360,8 +2497,18 @@ local function makeDraggable(dragHandle, targetGui, onDragStateChanged)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			dragging = true
 			dragStart = input.Position
-			startPos = UDim2.fromOffset(targetGui.AbsolutePosition.X, targetGui.AbsolutePosition.Y)
-			targetGui.Position = startPos
+			local inset = getInsetOffset()
+			startPos = UDim2.fromOffset(targetGui.AbsolutePosition.X, targetGui.AbsolutePosition.Y + inset.Y - inset.Y)
+			-- Chuyển vị trí tương đối về offset chuẩn theo khung cha (ScreenGui)
+			if targetGui.Position.X.Scale ~= 0 or targetGui.Position.Y.Scale ~= 0 then
+				startPos = UDim2.fromOffset(
+					targetGui.AbsolutePosition.X - screenGui.AbsolutePosition.X,
+					targetGui.AbsolutePosition.Y - screenGui.AbsolutePosition.Y
+				)
+				targetGui.Position = startPos
+			else
+				startPos = targetGui.Position
+			end
 
 			if onDragStateChanged then
 				onDragStateChanged(false)
@@ -1381,11 +2528,11 @@ local function makeDraggable(dragHandle, targetGui, onDragStateChanged)
 		end
 	end)
 
-	UserInputService.InputChanged:Connect(function(input)
+	trackConn(UserInputService.InputChanged:Connect(function(input)
 		if dragging and input == dragInput then
 			updatePosition(input)
 		end
-	end)
+	end))
 end
 
 makeDraggable(header, mainFrame)
@@ -1395,26 +2542,61 @@ makeDraggable(miniBtn, miniBtn, function(didMove)
 	miniWasDragged = didMove
 end)
 
+local dashWasDragged = false
+makeDraggable(dashFloatBtn, dashFloatBtn, function(didMove)
+	dashWasDragged = didMove
+end)
+
+dashFloatBtn.Activated:Connect(function()
+	if dashWasDragged then
+		dashWasDragged = false
+		return
+	end
+	performDash()
+end)
+
 -- ==========================================
--- THU NHỎ / MỞ RỘNG MƯỢT
+-- THU NHỎ / MỞ RỘNG / PHÍM TẮT & DỌN DẸP
 -- ==========================================
 local tweenInfo = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 
-minimizeBtn.Activated:Connect(function()
-	if state.minimized then
+local function setMinimized(shouldMinimize)
+	if shouldMinimize == state.minimized then
 		return
 	end
-	state.minimized = true
-	miniBtn.Position = UDim2.fromOffset(mainFrame.AbsolutePosition.X, mainFrame.AbsolutePosition.Y)
+	if shouldMinimize then
+		state.minimized = true
+		miniBtn.Position = UDim2.fromOffset(
+			mainFrame.AbsolutePosition.X - screenGui.AbsolutePosition.X,
+			mainFrame.AbsolutePosition.Y - screenGui.AbsolutePosition.Y
+		)
 
-	local shrink = TweenService:Create(mainFrame, tweenInfo, { Size = UDim2.new(0, MENU_WIDTH, 0, 0) })
-	shrink:Play()
-	shrink.Completed:Connect(function()
-		if state.minimized then
-			mainFrame.Visible = false
-			miniBtn.Visible = true
-		end
-	end)
+		local shrink = TweenService:Create(mainFrame, tweenInfo, { Size = UDim2.new(0, MENU_WIDTH, 0, 0) })
+		shrink:Play()
+		shrink.Completed:Connect(function()
+			if state.minimized and isAlive then
+				mainFrame.Visible = false
+				miniBtn.Visible = true
+			end
+		end)
+	else
+		state.minimized = false
+		local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+		local inset = screenGui.IgnoreGuiInset and Vector2.zero or GuiService:GetGuiInset()
+		local openX = math.clamp(miniBtn.AbsolutePosition.X - screenGui.AbsolutePosition.X, 0, math.max(0, viewport.X - MENU_WIDTH))
+		local openY = math.clamp(miniBtn.AbsolutePosition.Y - screenGui.AbsolutePosition.Y, 0, math.max(0, viewport.Y - inset.Y - MENU_HEIGHT))
+
+		miniBtn.Visible = false
+		mainFrame.Position = UDim2.fromOffset(openX, openY)
+		mainFrame.Size = UDim2.new(0, MENU_WIDTH, 0, 0)
+		mainFrame.Visible = true
+
+		TweenService:Create(mainFrame, tweenInfo, { Size = UDim2.new(0, MENU_WIDTH, 0, MENU_HEIGHT) }):Play()
+	end
+end
+
+minimizeBtn.Activated:Connect(function()
+	setMinimized(true)
 end)
 
 miniBtn.Activated:Connect(function()
@@ -1422,21 +2604,127 @@ miniBtn.Activated:Connect(function()
 		miniWasDragged = false
 		return
 	end
-	if not state.minimized then
+	setMinimized(false)
+end)
+
+trackConn(UserInputService.InputBegan:Connect(function(input, processed)
+	if processed or not isAlive then
 		return
 	end
-	state.minimized = false
+	if input.KeyCode == Enum.KeyCode.RightShift then
+		setMinimized(not state.minimized)
+	elseif input.KeyCode == Enum.KeyCode.F and state.dashEnabled and not UserInputService:GetFocusedTextBox() then
+		performDash()
+	end
+end))
 
-	local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
-	local openX = math.clamp(miniBtn.AbsolutePosition.X, 0, math.max(0, viewport.X - MENU_WIDTH))
-	local openY = math.clamp(miniBtn.AbsolutePosition.Y, 0, math.max(0, viewport.Y - MENU_HEIGHT))
+destroyMenu = function()
+	if not isAlive then
+		return
+	end
+	isAlive = false
 
-	miniBtn.Visible = false
-	mainFrame.Position = UDim2.fromOffset(openX, openY)
-	mainFrame.Size = UDim2.new(0, MENU_WIDTH, 0, 0)
-	mainFrame.Visible = true
+	state.speedEnabled = false
+	state.jumpEnabled = false
+	state.infJumpEnabled = false
+	state.flyEnabled = false
+	state.noclipEnabled = false
+	state.dashEnabled = false
+	state.noEnergyEnabled = false
+	state.gravityEnabled = false
+	state.autoFruitEnabled = false
+	state.autoCollectEnabled = false
+	state.autoFarmEnabled = false
+	state.fruitEspEnabled = false
+	state.playerEspEnabled = false
+	state.fullbrightEnabled = false
+	state.antiAfkEnabled = false
+	state.fpsBoostEnabled = false
+	state.fovValue = DEFAULT_FOV
 
-	TweenService:Create(mainFrame, tweenInfo, { Size = UDim2.new(0, MENU_WIDTH, 0, MENU_HEIGHT) }):Play()
+	stopFly()
+	stopNoclip()
+	syncDashButton()
+	applyNoEnergy()
+	applySpeed()
+	applyJump()
+	applyGravity()
+	applyFullbright()
+	applyAntiAfk()
+	applyFpsBoost()
+	applyFov()
+	clearFruitEsp()
+	clearPlayerEsp()
+
+	if walkSpeedConn then walkSpeedConn:Disconnect(); walkSpeedConn = nil end
+	if jumpPowerConn then jumpPowerConn:Disconnect(); jumpPowerConn = nil end
+	for _, conn in ipairs(connections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(connections)
+
+	if screenGui then
+		screenGui:Destroy()
+	end
+end
+
+closeBtn.Activated:Connect(destroyMenu)
+
+-- ==========================================
+-- VÒNG LẶP RIÊNG CHO TỰ CÀY LEVEL (NHANH & MƯỢT)
+-- ==========================================
+task.spawn(function()
+	while isAlive and screenGui.Parent do
+		task.wait(FARM_CONFIG.SCAN_INTERVAL)
+		if state.autoFarmEnabled then
+			stepAutoFarm()
+		end
+	end
+end)
+
+-- ==========================================
+-- VÒNG LẶP CẬP NHẬT NỀN (ESP, AUTO FRUIT, AUTO COLLECT)
+-- ==========================================
+task.spawn(function()
+	local autoScanTimer = 0
+	while isAlive and screenGui.Parent do
+		local dt = task.wait(0.35)
+		autoScanTimer += dt
+
+		local _, _, rootPart = getCharacterParts()
+
+		-- Cập nhật số lượng trái + Fruit ESP + Player ESP
+		local fruitCount = 0
+		if state.fruitEspEnabled then
+			fruitCount = updateFruitEsp(rootPart)
+		else
+			if next(fruitEspObjects) ~= nil then
+				clearFruitEsp()
+			end
+			fruitCount = #collectFruits()
+		end
+		fruitCountLabel.Text = "Trái trên bản đồ: " .. tostring(fruitCount)
+
+		updatePlayerEsp(rootPart)
+
+		-- Giữ đầy Năng lượng (Stamina) phía Client
+		if state.noEnergyEnabled then
+			refillEnergyClient()
+		end
+
+		-- Tự nhặt trái khi đứng gần
+		if state.autoCollectEnabled then
+			tryAutoCollectFruits(rootPart)
+		end
+
+		-- Tự dịch chuyển nội bộ khi chạy 1 file LocalScript duy nhất (không có Server Script)
+		if not fruitRemote and state.autoFruitEnabled and autoScanTimer >= FRUIT_CONFIG.AUTO_SCAN_INTERVAL then
+			autoScanTimer = 0
+			teleportLocalToNearestFruit(true)
+		end
+	end
 end)
 
 selectTab("movement")
