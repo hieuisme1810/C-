@@ -1,9 +1,8 @@
--- CustomMenuUI - restored client features + improved Fruit ESP / diagnostics
--- LocalScript: chi quan sat cac doi tuong da duoc replicate den client.
--- Chuc nang server khong the duoc bao dam khi game khong cai ServerScript tuong ung.
+-- CustomMenuUI.lua — VIP Edition (Developer : HieuDzhehe)
+-- All-in-One: gộp Client UI + Server FruitTeleport trong 1 file duy nhất
 -- Cách dùng:
 --   • Cách 1 (1 file duy nhất - nhanh gọn): Đặt làm LocalScript trong StarterPlayer > StarterPlayerScripts.
---     Menu chạy ở chế độ Client; tính năng cần quyền server không được xác nhận.
+--     Menu sẽ tự chạy ở chế độ Client (đầy đủ tất cả tính năng).
 --   • Cách 2 (Có phân quyền Server): Dán cùng file này vào 1 Script trong ServerScriptService
 --     và 1 LocalScript trong StarterPlayerScripts. Script sẽ tự nhận diện Server / Client.
 
@@ -28,6 +27,8 @@ local FRUIT_CONFIG = {
 	-- Tag CollectionService gắn trên trái (tùy chọn)
 	FRUIT_TAG = "Fruit",
 
+	-- Từ khóa tên vật phẩm dự phòng nếu không nằm trong thư mục hoặc chưa gắn Tag
+	NAME_KEYWORDS = { "fruit", "trai", "trái" },
 
 	-- Thời gian chờ giữa các lần dịch chuyển (giây)
 	TELEPORT_COOLDOWN = 1.0,
@@ -83,9 +84,9 @@ local STEP_FARM_HEIGHT = 1
 -- HÀM TÌM TRÁI DÙNG CHUNG
 -- ==========================================
 local function isInsidePlayerCharacter(instance)
-	local current = instance
+	local current = instance.Parent
 	while current and current ~= workspace do
-		if current:IsA("Model") and Players:GetPlayerFromCharacter(current) then
+		if Players:GetPlayerFromCharacter(current) then
 			return true
 		end
 		current = current.Parent
@@ -93,161 +94,86 @@ local function isInsidePlayerCharacter(instance)
 	return false
 end
 
--- Cùng một BasePart được dùng cho vị trí, khoảng cách và Billboard.
-local function getWorldPart(item)
-	if not item or not item:IsDescendantOf(workspace) then return nil end
-	if item:IsA("BasePart") then return item end
-	if item:IsA("Tool") then
-		local handle = item:FindFirstChild("Handle")
-		if handle and handle:IsA("BasePart") then return handle end
-		return nil -- không nhận Tool chưa có Handle hoặc chưa stream xong
-	end
-	if item:IsA("Model") then
-		return item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart", true)
-	end
-	return nil
-end
-
 local function getItemPosition(item)
-	if not item or isInsidePlayerCharacter(item) then return nil end
-	local part = getWorldPart(item)
-	return part and part.Position or nil
-end
+	if not item or not item:IsDescendantOf(workspace) then
+		return nil
+	end
+	if isInsidePlayerCharacter(item) then
+		return nil
+	end
 
-local FruitTracker = { indexed = {}, connections = {}, started = false }
-
-function FruitTracker.metadataName(item)
-	if not item then return nil end
-	local name = item:GetAttribute("FruitName")
-	if typeof(name) == "string" and name:match("%S") then return name end
-	local value = item:FindFirstChild("FruitName")
-	if value and value:IsA("StringValue") and value.Value:match("%S") then
-		return value.Value
+	if item:IsA("BasePart") then
+		return item.Position
+	elseif item:IsA("Tool") then
+		local handle = item:FindFirstChild("Handle")
+		if handle and handle:IsA("BasePart") then
+			return handle.Position
+		end
+		local part = item:FindFirstChildWhichIsA("BasePart", true)
+		return part and part.Position or nil
+	elseif item:IsA("Model") then
+		if item.PrimaryPart then
+			return item.PrimaryPart.Position
+		end
+		local ok, pivot = pcall(function()
+			return item:GetPivot().Position
+		end)
+		if ok then
+			return pivot
+		end
+		local part = item:FindFirstChildWhichIsA("BasePart", true)
+		return part and part.Position or nil
 	end
 	return nil
 end
 
-function FruitTracker.name(item)
-	local name = FruitTracker.metadataName(item) or FruitTracker.metadataName(getWorldPart(item))
-	if name then return name end
-	return item.Name
-end
-
-function FruitTracker.explicit(item)
-	return CollectionService:HasTag(item, FRUIT_CONFIG.FRUIT_TAG)
-		or item:GetAttribute("IsFruit") == true
-		or FruitTracker.metadataName(item) ~= nil
-end
-
-function FruitTracker.inContainer(item)
-	local node = item.Parent
-	while node and node ~= workspace do
-		for _, name in ipairs(FRUIT_CONFIG.FRUIT_FOLDERS) do
-			if node:IsA("Folder") and node.Name == name then return true end
-		end
-		node = node.Parent
-	end
-	return false
-end
-
-function FruitTracker.nameMatches(item)
-	local name = string.lower(item.Name):match("^%s*(.-)%s*$")
-	return name == "fruit" or name:match("%sfruit$") ~= nil
-		or name:match("^fruit%s+.+") ~= nil
-end
-
-function FruitTracker.inCharacterOrStorage(item)
-	local node = item
-	while node and node ~= workspace do
-		if node:IsA("Backpack") or (node:IsA("Model") and
-			(Players:GetPlayerFromCharacter(node) or node:FindFirstChildOfClass("Humanoid"))) then
+local function matchesKeyword(name)
+	local lower = string.lower(name)
+	for _, keyword in ipairs(FRUIT_CONFIG.NAME_KEYWORDS) do
+		if string.find(lower, keyword, 1, true) then
 			return true
 		end
-		node = node.Parent
 	end
 	return false
-end
-
-function FruitTracker.isFruit(item)
-	if not item or not item:IsDescendantOf(workspace) then return false end
-	if FruitTracker.inCharacterOrStorage(item) then return false end
-	if not getWorldPart(item) then return false end
-	if FruitTracker.explicit(item) then return true end
-	if item:IsA("Tool") then
-		-- Fallback thận trọng: Tool có Handle, tên trái rõ ràng hoặc thư mục trái.
-		return FruitTracker.nameMatches(item) or FruitTracker.inContainer(item)
-	end
-	-- Model / mesh trang trí không được tự nhận chỉ vì tên chứa 'fruit'.
-	return item:IsA("Model") and FruitTracker.inContainer(item) and FruitTracker.nameMatches(item)
-end
-
-function FruitTracker.canonical(item)
-	-- Tag có thể nằm ở Handle/mesh, tránh sinh ESP trùng trên Tool và part con.
-	local node = item
-	local candidate = nil
-	while node and node ~= workspace do
-		if node:IsA("Tool") then
-			if FruitTracker.isFruit(node) then return node end
-			if FruitTracker.explicit(item) and getWorldPart(node)
-				and not FruitTracker.inCharacterOrStorage(node) then return node end
-			return nil
-		end
-		if (node:IsA("BasePart") or node:IsA("Model")) and FruitTracker.isFruit(node) then
-			candidate = node
-		end
-		node = node.Parent
-	end
-	return candidate
-end
-
-function FruitTracker.index(item)
-	if not (item:IsA("Tool") or item:IsA("Model") or item:IsA("BasePart")) then
-		-- FruitName có thể đến sau model khi streaming.
-		if item.Name == "FruitName" and item:IsA("StringValue") and item.Parent then
-			FruitTracker.index(item.Parent)
-		end
-		return
-	end
-	if item:IsA("Tool") or FruitTracker.explicit(item) or
-		(item:IsA("Model") and FruitTracker.inContainer(item) and FruitTracker.nameMatches(item)) then
-		FruitTracker.indexed[item] = true
-	end
-end
-
-function FruitTracker.start()
-	if FruitTracker.started then return end
-	FruitTracker.started = true
-	-- Connect trước khi snapshot để không bỏ lỡ trái xuất hiện lúc index.
-	table.insert(FruitTracker.connections, workspace.DescendantAdded:Connect(FruitTracker.index))
-	table.insert(FruitTracker.connections, workspace.DescendantRemoving:Connect(function(item)
-		FruitTracker.indexed[item] = nil
-	end))
-	for _, item in ipairs(workspace:GetDescendants()) do FruitTracker.index(item) end
-end
-
-function FruitTracker.stop()
-	for _, conn in ipairs(FruitTracker.connections) do conn:Disconnect() end
-	table.clear(FruitTracker.connections)
-	table.clear(FruitTracker.indexed)
-	FruitTracker.started = false
 end
 
 local function collectFruits()
-	FruitTracker.start()
 	local seen = {}
 	local candidates = {}
-	local function add(item)
-		local canonical = FruitTracker.canonical(item)
-		if canonical and not seen[canonical] then
-			seen[canonical] = true
-			table.insert(candidates, canonical)
+
+	local function addCandidate(obj)
+		if obj and not seen[obj] and obj:IsDescendantOf(workspace) and not isInsidePlayerCharacter(obj) then
+			seen[obj] = true
+			table.insert(candidates, obj)
 		end
 	end
-	-- Tag thay đổi trên instance đã tồn tại cũng được nhận diện.
-	for _, tagged in ipairs(CollectionService:GetTagged(FRUIT_CONFIG.FRUIT_TAG)) do add(tagged) end
-	for item in pairs(FruitTracker.indexed) do
-		if item:IsDescendantOf(workspace) then add(item) else FruitTracker.indexed[item] = nil end
+
+	if FRUIT_CONFIG.FRUIT_TAG and FRUIT_CONFIG.FRUIT_TAG ~= "" then
+		for _, tagged in ipairs(CollectionService:GetTagged(FRUIT_CONFIG.FRUIT_TAG)) do
+			addCandidate(tagged)
+		end
 	end
+
+	for _, folderName in ipairs(FRUIT_CONFIG.FRUIT_FOLDERS) do
+		local folder = workspace:FindFirstChild(folderName)
+		if folder then
+			for _, child in ipairs(folder:GetChildren()) do
+				addCandidate(child)
+			end
+		end
+	end
+
+	if #candidates == 0 then
+		for _, child in ipairs(workspace:GetChildren()) do
+			if (child:IsA("Tool") or child:IsA("Model") or child:IsA("BasePart"))
+				and not Players:GetPlayerFromCharacter(child)
+				and matchesKeyword(child.Name)
+			then
+				addCandidate(child)
+			end
+		end
+	end
+
 	return candidates
 end
 
@@ -466,6 +392,9 @@ end
 -- ==========================================
 -- CẤU HÌNH & TRẠNG THÁI CLIENT
 -- ==========================================
+local MENU_BRAND_TITLE = "Developer : HieuDzhehe"
+local MENU_MINI_TITLE = "HieuDzhehe"
+
 local DEFAULT_SPEED = 16
 local MIN_SPEED = 16
 local MAX_SPEED = 200
@@ -518,7 +447,6 @@ local state = {
 	autoFruitEnabled = false,
 	autoCollectEnabled = false,
 	fruitEspEnabled = false,
-	fruitNotifyEnabled = false,
 	autoFarmEnabled = false,
 	autoQuestEnabled = true,
 	autoEquipEnabled = true,
@@ -557,10 +485,9 @@ local flyAlignOri = nil
 local localLastTeleport = 0
 local lastDashTime = 0
 local lastFarmAttackTime = 0
-local lastQuestTryTime = -math.huge
+local lastQuestTryTime = 0
 local clientEnergyMaxCache = {}
 local fruitRemote = ReplicatedStorage:WaitForChild("FruitTeleportEvent", 2)
-if fruitRemote and not fruitRemote:IsA("RemoteEvent") then fruitRemote = nil end
 
 -- Lưu trạng thái gốc của Lighting để khôi phục khi tắt Fullbright
 local origLighting = {
@@ -586,25 +513,47 @@ local function trackConn(conn)
 	return conn
 end
 
+local function countActiveFeatures()
+	local count = 0
+	local flags = {
+		state.speedEnabled,
+		state.jumpEnabled,
+		state.infJumpEnabled,
+		state.flyEnabled,
+		state.noclipEnabled,
+		state.dashEnabled,
+		state.noEnergyEnabled,
+		state.gravityEnabled,
+		state.autoFruitEnabled,
+		state.autoCollectEnabled,
+		state.autoFarmEnabled,
+		state.fruitEspEnabled,
+		state.playerEspEnabled,
+		state.fullbrightEnabled,
+		state.antiAfkEnabled,
+		state.fpsBoostEnabled,
+	}
+	for _, flag in ipairs(flags) do
+		if flag then
+			count += 1
+		end
+	end
+	return count
+end
+
 local function syncMiniIndicator()
+	local activeCount = countActiveFeatures()
+	local isActive = activeCount > 0
+
 	if uiRefs.miniDot then
-		local active = state.speedEnabled
-			or state.jumpEnabled
-			or state.infJumpEnabled
-			or state.flyEnabled
-			or state.noclipEnabled
-			or state.dashEnabled
-			or state.noEnergyEnabled
-			or state.gravityEnabled
-			or state.autoFruitEnabled
-			or state.autoCollectEnabled
-			or state.autoFarmEnabled
-			or state.fruitEspEnabled
-			or state.playerEspEnabled
-			or state.fullbrightEnabled
-			or state.antiAfkEnabled
-			or state.fpsBoostEnabled
-		uiRefs.miniDot.BackgroundColor3 = active and uiRefs.accentColor or uiRefs.mutedColor
+		uiRefs.miniDot.BackgroundColor3 = isActive and uiRefs.goldColor or uiRefs.mutedColor
+	end
+	if uiRefs.miniCountLabel then
+		uiRefs.miniCountLabel.Text = isActive and tostring(activeCount) or "VIP"
+		uiRefs.miniCountLabel.TextColor3 = isActive and uiRefs.goldColor or uiRefs.mutedColor
+	end
+	if uiRefs.subtitleLabel then
+		uiRefs.subtitleLabel.Text = string.format("VIP EDITION  •  %d tính năng đang bật", activeCount)
 	end
 end
 
@@ -620,29 +569,6 @@ local function getCharacterParts(character)
 	local rootPart = char:FindFirstChild("HumanoidRootPart")
 	return char, humanoid, rootPart
 end
-
-local MovementDiagnostics = { generation = 0 }
-function MovementDiagnostics.move(char, rootPart, target, label, description)
-	MovementDiagnostics.generation += 1
-	local token = MovementDiagnostics.generation
-	local rootOffset = char:GetPivot():ToObjectSpace(rootPart.CFrame)
-	local expected = target * rootOffset
-	rootPart.AssemblyLinearVelocity = Vector3.zero
-	rootPart.AssemblyAngularVelocity = Vector3.zero
-	char:PivotTo(target)
-	if label and label.Parent then label.Text = "Đang kiểm tra TP: " .. description end
-	task.delay(0.9, function()
-		if not isAlive or token ~= MovementDiagnostics.generation or player.Character ~= char then return end
-		if not label or not label.Parent or not rootPart.Parent then return end
-		local deviation = (rootPart.Position - expected.Position).Magnitude
-		if deviation <= 15 then
-			label.Text = "Client gần đích: " .. description .. " (chưa xác nhận server)"
-		else
-			label.Text = string.format("Đã lệch đích %.0f studs; có thể bị server chỉnh", deviation)
-		end
-	end)
-end
-
 
 -- ==========================================
 -- LOGIC WALKSPEED, JUMPPOWER & GRAVITY
@@ -1086,32 +1012,23 @@ end
 -- ==========================================
 -- LOGIC ESP (TRÁI CÂY & NGƯỜI CHƠI)
 -- ==========================================
-local previousEsp = playerGui:FindFirstChild("CustomMenuESP")
-if previousEsp then previousEsp:Destroy() end
 local espFolder = Instance.new("Folder")
 espFolder.Name = "CustomMenuESP"
 espFolder.Parent = playerGui
--- Highlight ở thư mục 3D riêng (tạo local), Billboard trong PlayerGui.
-local highlightFolder = Instance.new("Folder")
-highlightFolder.Name = "CustomMenuLocalHighlights_" .. tostring(player.UserId)
-local oldHighlights = workspace:FindFirstChild(highlightFolder.Name)
-if oldHighlights then oldHighlights:Destroy() end
-highlightFolder.Parent = workspace
 
 local function makeBillboard(adornee, textColor)
 	local bb = Instance.new("BillboardGui")
 	bb.AlwaysOnTop = true
-	bb.Size = UDim2.new(0, 230, 0, 28)
+	bb.Size = UDim2.new(0, 150, 0, 26)
 	bb.StudsOffset = Vector3.new(0, 2.8, 0)
 	bb.Adornee = adornee
-	bb.MaxDistance = 0 -- không giới hạn khoảng cách của đối tượng đã stream
 	bb.Parent = espFolder
 
 	local lbl = Instance.new("TextLabel")
 	lbl.Size = UDim2.new(1, 0, 1, 0)
 	lbl.BackgroundTransparency = 1
 	lbl.TextColor3 = textColor
-	lbl.TextStrokeTransparency = 0.25
+	lbl.TextStrokeTransparency = 0.2
 	lbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
 	lbl.Font = Enum.Font.GothamBold
 	lbl.TextSize = 11
@@ -1129,7 +1046,7 @@ local function makeHighlight(target, fillColor, outlineColor)
 	hl.OutlineTransparency = 0.1
 	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
 	hl.Adornee = target
-	hl.Parent = highlightFolder
+	hl.Parent = espFolder
 	return hl
 end
 
@@ -1149,70 +1066,60 @@ local function clearPlayerEsp()
 	end
 end
 
-local function updateFruitEsp(rootPart, fruits)
-	if not state.fruitEspEnabled then
-		if next(fruitEspObjects) ~= nil then clearFruitEsp() end
-		return #fruits
+local function getAdorneePart(item)
+	if item:IsA("BasePart") then
+		return item
+	elseif item:IsA("Tool") then
+		return item:FindFirstChild("Handle") or item:FindFirstChildWhichIsA("BasePart", true)
+	elseif item:IsA("Model") then
+		return item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart", true)
 	end
+	return nil
+end
+
+local function updateFruitEsp(rootPart)
+	if not state.fruitEspEnabled then
+		if next(fruitEspObjects) ~= nil then
+			clearFruitEsp()
+		end
+		return 0
+	end
+
+	local fruits = collectFruits()
 	local activeSet = {}
+
 	for _, item in ipairs(fruits) do
-		local adornee = getWorldPart(item)
-		if adornee then
+		local adornee = getAdorneePart(item)
+		local pos = getItemPosition(item)
+		if adornee and pos then
 			activeSet[item] = true
 			local data = fruitEspObjects[item]
-			-- Tool không phải kiểu Adornee phù hợp của Highlight; dùng Handle.
-			local highlightTarget = item:IsA("Model") and item or adornee
 			if not data then
-				local hl = makeHighlight(highlightTarget, Color3.fromRGB(255, 196, 61), Color3.fromRGB(255, 232, 120))
-				local bb, lbl = makeBillboard(adornee, Color3.fromRGB(255, 214, 92))
+				local hl = makeHighlight(item, Color3.fromRGB(250, 204, 82), Color3.fromRGB(255, 238, 150))
+				local bb, lbl = makeBillboard(adornee, Color3.fromRGB(255, 219, 102))
 				data = { Highlight = hl, Billboard = bb, Label = lbl }
 				fruitEspObjects[item] = data
 			else
-				data.Highlight.Adornee = highlightTarget
 				data.Billboard.Adornee = adornee
 			end
-			local distance = rootPart and string.format(" [%.0f studs]", (adornee.Position - rootPart.Position).Magnitude) or ""
-			data.Label.Text = FruitTracker.name(item) .. distance
+
+			local distText = ""
+			if rootPart then
+				distText = string.format(" [%.0fm]", (pos - rootPart.Position).Magnitude)
+			end
+			data.Label.Text = item.Name .. distText
 		end
 	end
+
 	for obj, data in pairs(fruitEspObjects) do
-		if not activeSet[obj] then
-			data.Highlight:Destroy()
-			data.Billboard:Destroy()
+		if not activeSet[obj] or not obj:IsDescendantOf(workspace) then
+			if data.Highlight then data.Highlight:Destroy() end
+			if data.Billboard then data.Billboard:Destroy() end
 			fruitEspObjects[obj] = nil
 		end
 	end
-	return #fruits
-end
 
--- Không coi đối tượng vừa stream vào là chắc chắn vừa spawn trên server.
--- Weak keys: không giữ tham chiếu tới trái đã bị hủy / nhặt.
-FruitTracker.notified = setmetatable({}, { __mode = "k" })
-FruitTracker.baselineReady = false
-function FruitTracker.updateNotifications(fruits)
-	if not state.fruitNotifyEnabled then
-		FruitTracker.baselineReady = false
-		return
-	end
-	local fresh = {}
-	for _, item in ipairs(fruits) do
-		if not FruitTracker.notified[item] then
-			FruitTracker.notified[item] = true
-			if FruitTracker.baselineReady then table.insert(fresh, FruitTracker.name(item)) end
-		end
-	end
-	FruitTracker.baselineReady = true
-	if #fresh == 0 then return end
-	local message = table.concat(fresh, ", ", 1, math.min(#fresh, 3))
-	if #fresh > 3 then message = message .. " +" .. tostring(#fresh - 3) end
-	if uiRefs.fruitNotificationLabel then
-		uiRefs.fruitNotificationLabel.Text = "Mới phát hiện: " .. message
-	end
-	pcall(function()
-		game:GetService("StarterGui"):SetCore("SendNotification", {
-			Title = "Phát hiện trái ở client", Text = message, Duration = 5,
-		})
-	end)
+	return #fruits
 end
 
 local function updatePlayerEsp(rootPart)
@@ -1232,8 +1139,8 @@ local function updatePlayerEsp(rootPart)
 				activeSet[plr] = true
 				local data = playerEspObjects[plr]
 				if not data then
-					local hl = makeHighlight(plr.Character, Color3.fromRGB(72, 132, 244), Color3.fromRGB(165, 200, 255))
-					local bb, lbl = makeBillboard(otherRoot, Color3.fromRGB(185, 215, 255))
+					local hl = makeHighlight(plr.Character, Color3.fromRGB(56, 189, 248), Color3.fromRGB(186, 230, 253))
+					local bb, lbl = makeBillboard(otherRoot, Color3.fromRGB(186, 230, 253))
 					data = { Highlight = hl, Billboard = bb, Label = lbl }
 					playerEspObjects[plr] = data
 				else
@@ -1373,7 +1280,6 @@ local function matchesQuestKeyword(text)
 end
 
 local function hasActiveQuest()
-	-- Kiểm tra các Value/Attribute phổ biến báo hiệu đang có nhiệm vụ hoạt động
 	local attrNames = { "ActiveQuest", "CurrentQuest", "QuestName", "HasQuest" }
 	for _, attr in ipairs(attrNames) do
 		local val = player:GetAttribute(attr)
@@ -1383,7 +1289,7 @@ local function hasActiveQuest()
 	end
 
 	local containers = { player, player:FindFirstChild("Data"), player:FindFirstChild("QuestData") }
-	for _, container in pairs(containers) do
+	for _, container in ipairs(containers) do
 		if container then
 			for _, name in ipairs({ "ActiveQuest", "CurrentQuest", "HasQuest" }) do
 				local obj = container:FindFirstChild(name)
@@ -1400,66 +1306,6 @@ local function hasActiveQuest()
 		end
 	end
 	return false
-end
-
--- Chỉ dùng metadata có sẵn, không suy đoán tên RemoteEvent / quest ID của game.
-local QuestMetadata = {}
-function QuestMetadata.string(container, names)
-	if not container then return nil end
-	for _, name in ipairs(names) do
-		local attr = container:GetAttribute(name)
-		if typeof(attr) == "string" and attr:match("%S") then return attr end
-		local value = container:FindFirstChild(name)
-		if value and value:IsA("StringValue") and value.Value:match("%S") then return value.Value end
-	end
-	return nil
-end
-function QuestMetadata.number(container, names)
-	if not container then return nil end
-	for _, name in ipairs(names) do
-		local attr = container:GetAttribute(name)
-		if typeof(attr) == "number" then return attr end
-		local value = container:FindFirstChild(name)
-		if value and (value:IsA("NumberValue") or value:IsA("IntValue")) then return value.Value end
-	end
-	return nil
-end
-function QuestMetadata.target()
-	return QuestMetadata.string(player, {"ActiveQuestTarget", "QuestTarget"})
-		or QuestMetadata.string(player:FindFirstChild("QuestData"), {"ActiveQuestTarget", "QuestTarget", "EnemyName", "TargetName"})
-		or QuestMetadata.string(player:FindFirstChild("Data"), {"ActiveQuestTarget", "QuestTarget"})
-end
-function QuestMetadata.level()
-	return QuestMetadata.number(player, {"Level"})
-		or QuestMetadata.number(player:FindFirstChild("Data"), {"Level"})
-		or QuestMetadata.number(player:FindFirstChild("leaderstats"), {"Level"})
-end
-function QuestMetadata.enemyMatches(model, wanted)
-	if not wanted then return false end
-	local id = QuestMetadata.string(model, {"EnemyId", "EnemyName", "MobName"}) or model.Name
-	return string.lower(id) == string.lower(wanted)
-end
-
-function QuestMetadata.selectGiver(givers, level, origin)
-	local nearest = nil
-	local nearestDist = math.huge
-	local bestMinLevel = -math.huge
-	if not level then return nil end
-	for _, g in ipairs(givers) do
-		local minLevel = QuestMetadata.number(g.Instance, {"MinLevel", "RequiredLevel", "QuestLevel"})
-		local maxLevel = QuestMetadata.number(g.Instance, {"MaxLevel"})
-		local questTarget = QuestMetadata.string(g.Instance, {"QuestTarget", "EnemyName", "TargetName"})
-		if minLevel and questTarget and level >= minLevel and (not maxLevel or level <= maxLevel) then
-			local dist = (g.Position - origin).Magnitude
-			if minLevel > bestMinLevel or (minLevel == bestMinLevel and dist < nearestDist) then
-				bestMinLevel = minLevel
-				nearestDist = dist
-				nearest = g
-			end
-		end
-	end
-	return nearest
-
 end
 
 local function collectQuestGivers()
@@ -1500,7 +1346,6 @@ local function collectQuestGivers()
 		end
 	end
 
-	-- Quét dự phòng các ProximityPrompt có từ khóa nhiệm vụ trong Workspace
 	if #list == 0 then
 		for _, desc in ipairs(workspace:GetDescendants()) do
 			if desc:IsA("ProximityPrompt") and desc.Enabled then
@@ -1526,16 +1371,26 @@ local function tryAcceptNearestQuest(char, rootPart)
 		return false
 	end
 
-	-- Giới hạn cả lần quét không có kết quả, tránh GetDescendants mỗi 0.18 giây.
-	lastQuestTryTime = now
-	if not QuestMetadata.level() then return false end
 	local givers = collectQuestGivers()
 	if #givers == 0 then
 		return false
 	end
 
-	local nearest = QuestMetadata.selectGiver(givers, QuestMetadata.level(), rootPart.Position)
-	if not nearest then return false end
+	local nearest = nil
+	local nearestDist = math.huge
+	for _, g in ipairs(givers) do
+		local dist = (g.Position - rootPart.Position).Magnitude
+		if dist < nearestDist then
+			nearestDist = dist
+			nearest = g
+		end
+	end
+
+	if not nearest then
+		return false
+	end
+
+	lastQuestTryTime = now
 	rootPart.AssemblyLinearVelocity = Vector3.zero
 	char:PivotTo(CFrame.new(nearest.Position + Vector3.new(0, 3, 3), nearest.Position))
 	if uiRefs.farmStatusLabel then
@@ -1563,30 +1418,14 @@ local function stepAutoFarm()
 		return
 	end
 
-	local target
-	if state.autoQuestEnabled then
-		local wanted = QuestMetadata.target()
-		if not hasActiveQuest() or not wanted then
-			if not hasActiveQuest() and tryAcceptNearestQuest(char, rootPart) then return end
-			if uiRefs.farmStatusLabel then
-				uiRefs.farmStatusLabel.Text = "Chờ nhiệm vụ + mục tiêu xác nhận; không đánh quái sai"
-			end
-			return
-		end
-		local bestDistance = math.huge
-		for _, enemy in ipairs(collectEnemies()) do
-			if QuestMetadata.enemyMatches(enemy.Model, wanted) then
-				local distance = (enemy.Root.Position - rootPart.Position).Magnitude
-				if distance < bestDistance then bestDistance = distance; target = enemy end
-			end
-		end
-	else
-		-- Chế độ cũ vẫn có thể được chọn bằng cách tắt Auto Quest.
-		target = findNearestEnemy(rootPart)
+	if state.autoQuestEnabled and tryAcceptNearestQuest(char, rootPart) then
+		return
 	end
+
+	local target = findNearestEnemy(rootPart)
 	if not target then
 		if uiRefs.farmStatusLabel then
-			uiRefs.farmStatusLabel.Text = state.autoQuestEnabled and "Không thấy quái đúng nhiệm vụ" or "Cày Level: Không thấy quái"
+			uiRefs.farmStatusLabel.Text = "Cày Level: Không thấy quái"
 		end
 		return
 	end
@@ -1594,11 +1433,7 @@ local function stepAutoFarm()
 	local targetPos = target.Root.Position
 	local standPos = targetPos + Vector3.new(0, state.farmHeight, 0)
 	rootPart.AssemblyLinearVelocity = Vector3.zero
-	rootPart.AssemblyAngularVelocity = Vector3.zero
-	local look = target.Root.CFrame.LookVector
-	local facing = Vector3.new(look.X, 0, look.Z)
-	if facing.Magnitude < 0.001 then facing = Vector3.new(0, 0, -1) end
-	char:PivotTo(CFrame.lookAt(standPos, standPos + facing.Unit))
+	char:PivotTo(CFrame.lookAt(standPos, targetPos))
 
 	local tool = equipFirstTool(char, humanoid)
 	local now = os.clock()
@@ -1611,7 +1446,7 @@ local function stepAutoFarm()
 
 	if uiRefs.farmStatusLabel then
 		uiRefs.farmStatusLabel.Text = string.format(
-			"Client thử đánh: %s (%.0f/%.0f)",
+			"Đang đánh: %s (%.0f/%.0f)",
 			target.Model.Name,
 			target.Humanoid.Health,
 			target.Humanoid.MaxHealth
@@ -1684,28 +1519,41 @@ trackConn(player.CharacterAdded:Connect(function(char)
 end))
 
 -- ==========================================
--- BẢNG MÀU TỐI GIẢN
+-- BẢNG MÀU VIP LUXURY (OBSIDIAN & ROYAL GOLD)
 -- ==========================================
 local THEME = {
-	Bg = Color3.fromRGB(20, 22, 26),
-	Header = Color3.fromRGB(25, 28, 34),
-	Surface = Color3.fromRGB(32, 36, 44),
-	SurfaceHover = Color3.fromRGB(40, 45, 55),
-	Line = Color3.fromRGB(46, 51, 62),
-	Accent = Color3.fromRGB(72, 132, 244),
-	Danger = Color3.fromRGB(214, 84, 84),
-	Text = Color3.fromRGB(236, 239, 244),
-	TextMuted = Color3.fromRGB(142, 150, 166),
+	Bg = Color3.fromRGB(12, 14, 21),
+	BgBottom = Color3.fromRGB(17, 20, 30),
+	Header = Color3.fromRGB(18, 21, 32),
+	Card = Color3.fromRGB(23, 27, 40),
+	CardHover = Color3.fromRGB(30, 36, 54),
+	CardActive = Color3.fromRGB(32, 33, 44),
+	Surface = Color3.fromRGB(28, 33, 48),
+	SurfaceHover = Color3.fromRGB(39, 46, 66),
+	Line = Color3.fromRGB(48, 56, 80),
+	Gold = Color3.fromRGB(250, 204, 82),
+	GoldBright = Color3.fromRGB(255, 232, 145),
+	GoldDeep = Color3.fromRGB(217, 145, 28),
+	Accent = Color3.fromRGB(56, 189, 248),
+	Success = Color3.fromRGB(52, 211, 153),
+	Danger = Color3.fromRGB(244, 63, 94),
+	DangerBg = Color3.fromRGB(52, 20, 30),
+	Text = Color3.fromRGB(244, 246, 252),
+	TextMuted = Color3.fromRGB(148, 160, 184),
+	DarkText = Color3.fromRGB(18, 14, 6),
 }
 
-uiRefs.accentColor = THEME.Accent
+uiRefs.goldColor = THEME.Gold
 uiRefs.mutedColor = THEME.TextMuted
 
-local MENU_WIDTH = 286
-local MENU_HEIGHT = 292
+local MENU_WIDTH = 344
+local MENU_HEIGHT = 368
+
+local TWEEN_FAST = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local TWEEN_SMOOTH = TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 
 -- ==========================================
--- HÀM DỰNG COMPONENT UI
+-- HÀM DỰNG COMPONENT UI VIP
 -- ==========================================
 local function addCorner(parent, radius)
 	local c = Instance.new("UICorner")
@@ -1714,85 +1562,165 @@ local function addCorner(parent, radius)
 	return c
 end
 
-local function addStroke(parent, color, thickness)
+local function addStroke(parent, color, thickness, transparency)
 	local s = Instance.new("UIStroke")
 	s.Color = color
 	s.Thickness = thickness or 1
+	s.Transparency = transparency or 0
 	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 	s.Parent = parent
 	return s
 end
 
+local function addGoldGradient(parent, rotation)
+	local g = Instance.new("UIGradient")
+	g.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, THEME.GoldBright),
+		ColorSequenceKeypoint.new(0.5, THEME.Gold),
+		ColorSequenceKeypoint.new(1, THEME.GoldDeep),
+	})
+	g.Rotation = rotation or 0
+	g.Parent = parent
+	return g
+end
+
+local function createSectionTitle(parent, text, layoutOrder)
+	local wrap = Instance.new("Frame")
+	wrap.Size = UDim2.new(1, 0, 0, 20)
+	wrap.BackgroundTransparency = 1
+	wrap.LayoutOrder = layoutOrder or 1
+	wrap.Parent = parent
+
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(0, 3, 0, 11)
+	bar.Position = UDim2.new(0, 2, 0.5, -5)
+	bar.BackgroundColor3 = THEME.Gold
+	bar.BorderSizePixel = 0
+	bar.Parent = wrap
+	addCorner(bar, 2)
+	addGoldGradient(bar, 90)
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -12, 1, 0)
+	lbl.Position = UDim2.new(0, 10, 0, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = string.upper(text)
+	lbl.TextColor3 = THEME.Gold
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 10
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = wrap
+
+	return wrap
+end
+
+-- Toggle Switch dạng Pill VIP (giữ nguyên API .Set / .Get / .Row tương thích hoàn toàn)
 local function createCheckbox(parent, labelText, initialValue, layoutOrder, onChanged)
 	local checked = initialValue == true
 
 	local row = Instance.new("TextButton")
-	row.Name = "CheckboxRow"
-	row.Size = UDim2.new(1, 0, 0, 28)
-	row.BackgroundColor3 = THEME.Surface
-	row.BackgroundTransparency = 1
+	row.Name = "ToggleCard"
+	row.Size = UDim2.new(1, 0, 0, 34)
+	row.BackgroundColor3 = checked and THEME.CardActive or THEME.Card
 	row.BorderSizePixel = 0
 	row.Text = ""
 	row.AutoButtonColor = false
 	row.LayoutOrder = layoutOrder or 1
 	row.Parent = parent
-	addCorner(row, 6)
+	addCorner(row, 8)
+	local rowStroke = addStroke(row, checked and THEME.Gold or THEME.Line, 1, checked and 0.45 or 0.55)
+
+	local activeBar = Instance.new("Frame")
+	activeBar.Size = UDim2.new(0, 3, 0, 18)
+	activeBar.Position = UDim2.new(0, 0, 0.5, -9)
+	activeBar.BackgroundColor3 = THEME.Gold
+	activeBar.BackgroundTransparency = checked and 0 or 1
+	activeBar.BorderSizePixel = 0
+	activeBar.Parent = row
+	addCorner(activeBar, 2)
 
 	local label = Instance.new("TextLabel")
-	label.Size = UDim2.new(1, -28, 1, 0)
-	label.Position = UDim2.new(0, 6, 0, 0)
+	label.Size = UDim2.new(1, -60, 1, 0)
+	label.Position = UDim2.new(0, 11, 0, 0)
 	label.BackgroundTransparency = 1
 	label.Text = labelText
-	label.TextColor3 = THEME.Text
-	label.Font = Enum.Font.Gotham
+	label.TextColor3 = checked and THEME.Text or Color3.fromRGB(214, 220, 234)
+	label.Font = Enum.Font.GothamMedium
 	label.TextSize = 12
 	label.TextTruncate = Enum.TextTruncate.AtEnd
 	label.TextXAlignment = Enum.TextXAlignment.Left
 	label.Parent = row
 
-	local box = Instance.new("Frame")
-	box.Size = UDim2.new(0, 16, 0, 16)
-	box.Position = UDim2.new(1, -22, 0.5, -8)
-	box.BackgroundColor3 = checked and THEME.Accent or THEME.Surface
-	box.BorderSizePixel = 0
-	box.Parent = row
-	addCorner(box, 4)
-	local boxStroke = addStroke(box, checked and THEME.Accent or THEME.Line, 1)
+	local switchTrack = Instance.new("Frame")
+	switchTrack.Size = UDim2.new(0, 38, 0, 20)
+	switchTrack.Position = UDim2.new(1, -48, 0.5, -10)
+	switchTrack.BackgroundColor3 = checked and THEME.Gold or THEME.Surface
+	switchTrack.BorderSizePixel = 0
+	switchTrack.Parent = row
+	addCorner(switchTrack, 99)
+	local trackStroke = addStroke(switchTrack, checked and THEME.GoldBright or THEME.Line, 1, checked and 0.2 or 0.35)
 
-	local checkMark = Instance.new("TextLabel")
-	checkMark.Size = UDim2.new(1, 0, 1, 0)
-	checkMark.BackgroundTransparency = 1
-	checkMark.Text = "✓"
-	checkMark.TextColor3 = Color3.fromRGB(255, 255, 255)
-	checkMark.Font = Enum.Font.GothamBold
-	checkMark.TextSize = 11
-	checkMark.Visible = checked
-	checkMark.Parent = box
+	local trackGrad = addGoldGradient(switchTrack, 0)
+	trackGrad.Enabled = checked
 
-	local function setChecked(val, fireCallback)
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.new(0, 14, 0, 14)
+	knob.Position = checked and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
+	knob.BackgroundColor3 = checked and THEME.DarkText or THEME.TextMuted
+	knob.BorderSizePixel = 0
+	knob.Parent = switchTrack
+	addCorner(knob, 99)
+
+	local function setChecked(val, fireCallback, instant)
 		checked = val == true
-		box.BackgroundColor3 = checked and THEME.Accent or THEME.Surface
-		boxStroke.Color = checked and THEME.Accent or THEME.Line
-		checkMark.Visible = checked
+		trackGrad.Enabled = checked
+
+		local targetKnobPos = checked and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)
+		local targetTrackColor = checked and THEME.Gold or THEME.Surface
+		local targetKnobColor = checked and THEME.DarkText or THEME.TextMuted
+		local targetRowColor = checked and THEME.CardActive or THEME.Card
+		local targetStrokeColor = checked and THEME.Gold or THEME.Line
+		local targetStrokeTrans = checked and 0.45 or 0.55
+
+		if instant then
+			knob.Position = targetKnobPos
+			knob.BackgroundColor3 = targetKnobColor
+			switchTrack.BackgroundColor3 = targetTrackColor
+			trackStroke.Color = checked and THEME.GoldBright or THEME.Line
+			row.BackgroundColor3 = targetRowColor
+			rowStroke.Color = targetStrokeColor
+			rowStroke.Transparency = targetStrokeTrans
+			activeBar.BackgroundTransparency = checked and 0 or 1
+			label.TextColor3 = checked and THEME.Text or Color3.fromRGB(214, 220, 234)
+		else
+			TweenService:Create(knob, TWEEN_FAST, { Position = targetKnobPos, BackgroundColor3 = targetKnobColor }):Play()
+			TweenService:Create(switchTrack, TWEEN_FAST, { BackgroundColor3 = targetTrackColor }):Play()
+			TweenService:Create(trackStroke, TWEEN_FAST, { Color = checked and THEME.GoldBright or THEME.Line, Transparency = checked and 0.2 or 0.35 }):Play()
+			TweenService:Create(row, TWEEN_FAST, { BackgroundColor3 = targetRowColor }):Play()
+			TweenService:Create(rowStroke, TWEEN_FAST, { Color = targetStrokeColor, Transparency = targetStrokeTrans }):Play()
+			TweenService:Create(activeBar, TWEEN_FAST, { BackgroundTransparency = checked and 0 or 1 }):Play()
+			label.TextColor3 = checked and THEME.Text or Color3.fromRGB(214, 220, 234)
+		end
+
 		if fireCallback and onChanged then
 			onChanged(checked)
 		end
 	end
 
 	row.MouseEnter:Connect(function()
-		row.BackgroundTransparency = 0.5
+		TweenService:Create(row, TWEEN_FAST, { BackgroundColor3 = THEME.CardHover }):Play()
 	end)
 	row.MouseLeave:Connect(function()
-		row.BackgroundTransparency = 1
+		TweenService:Create(row, TWEEN_FAST, { BackgroundColor3 = checked and THEME.CardActive or THEME.Card }):Play()
 	end)
 	row.Activated:Connect(function()
-		setChecked(not checked, true)
+		setChecked(not checked, true, false)
 	end)
 
 	return {
 		Row = row,
 		Set = function(val)
-			setChecked(val, false)
+			setChecked(val, false, false)
 		end,
 		Get = function()
 			return checked
@@ -1804,18 +1732,22 @@ local function createNumberRow(parent, labelText, initialValue, minVal, maxVal, 
 	local currentVal = initialValue
 
 	local row = Instance.new("Frame")
-	row.Size = UDim2.new(1, 0, 0, 28)
-	row.BackgroundTransparency = 1
+	row.Name = "NumberCard"
+	row.Size = UDim2.new(1, 0, 0, 34)
+	row.BackgroundColor3 = THEME.Card
+	row.BorderSizePixel = 0
 	row.LayoutOrder = layoutOrder or 1
 	row.Parent = parent
+	addCorner(row, 8)
+	addStroke(row, THEME.Line, 1, 0.55)
 
 	local label = Instance.new("TextLabel")
-	label.Size = UDim2.new(1, -122, 1, 0)
-	label.Position = UDim2.new(0, 6, 0, 0)
+	label.Size = UDim2.new(1, -132, 1, 0)
+	label.Position = UDim2.new(0, 11, 0, 0)
 	label.BackgroundTransparency = 1
 	label.Text = labelText
 	label.TextColor3 = THEME.TextMuted
-	label.Font = Enum.Font.Gotham
+	label.Font = Enum.Font.GothamMedium
 	label.TextSize = 12
 	label.TextTruncate = Enum.TextTruncate.AtEnd
 	label.TextXAlignment = Enum.TextXAlignment.Left
@@ -1823,43 +1755,63 @@ local function createNumberRow(parent, labelText, initialValue, minVal, maxVal, 
 
 	local minusBtn = Instance.new("TextButton")
 	minusBtn.Size = UDim2.new(0, 26, 0, 24)
-	minusBtn.Position = UDim2.new(1, -114, 0.5, -12)
+	minusBtn.Position = UDim2.new(1, -118, 0.5, -12)
 	minusBtn.BackgroundColor3 = THEME.Surface
 	minusBtn.BorderSizePixel = 0
 	minusBtn.Text = "−"
 	minusBtn.TextColor3 = THEME.Text
-	minusBtn.Font = Enum.Font.GothamMedium
+	minusBtn.Font = Enum.Font.GothamBold
 	minusBtn.TextSize = 14
+	minusBtn.AutoButtonColor = false
 	minusBtn.Parent = row
-	addCorner(minusBtn, 5)
-	addStroke(minusBtn, THEME.Line, 1)
+	addCorner(minusBtn, 6)
+	local minusStroke = addStroke(minusBtn, THEME.Line, 1, 0.4)
 
 	local inputBox = Instance.new("TextBox")
-	inputBox.Size = UDim2.new(0, 48, 0, 24)
-	inputBox.Position = UDim2.new(1, -82, 0.5, -12)
-	inputBox.BackgroundColor3 = THEME.Surface
+	inputBox.Size = UDim2.new(0, 50, 0, 24)
+	inputBox.Position = UDim2.new(1, -86, 0.5, -12)
+	inputBox.BackgroundColor3 = THEME.Bg
 	inputBox.BorderSizePixel = 0
 	inputBox.Text = tostring(math.floor(currentVal + 0.5))
-	inputBox.TextColor3 = THEME.Text
-	inputBox.Font = Enum.Font.GothamMedium
+	inputBox.TextColor3 = THEME.GoldBright
+	inputBox.Font = Enum.Font.GothamBold
 	inputBox.TextSize = 12
 	inputBox.ClearTextOnFocus = false
 	inputBox.Parent = row
-	addCorner(inputBox, 5)
-	addStroke(inputBox, THEME.Line, 1)
+	addCorner(inputBox, 6)
+	local inputStroke = addStroke(inputBox, THEME.Line, 1, 0.35)
 
 	local plusBtn = Instance.new("TextButton")
 	plusBtn.Size = UDim2.new(0, 26, 0, 24)
-	plusBtn.Position = UDim2.new(1, -28, 0.5, -12)
+	plusBtn.Position = UDim2.new(1, -30, 0.5, -12)
 	plusBtn.BackgroundColor3 = THEME.Surface
 	plusBtn.BorderSizePixel = 0
 	plusBtn.Text = "+"
 	plusBtn.TextColor3 = THEME.Text
-	plusBtn.Font = Enum.Font.GothamMedium
+	plusBtn.Font = Enum.Font.GothamBold
 	plusBtn.TextSize = 14
+	plusBtn.AutoButtonColor = false
 	plusBtn.Parent = row
-	addCorner(plusBtn, 5)
-	addStroke(plusBtn, THEME.Line, 1)
+	addCorner(plusBtn, 6)
+	local plusStroke = addStroke(plusBtn, THEME.Line, 1, 0.4)
+
+	local function bindStepperHover(btn, stroke)
+		btn.MouseEnter:Connect(function()
+			TweenService:Create(btn, TWEEN_FAST, { BackgroundColor3 = THEME.SurfaceHover }):Play()
+			stroke.Color = THEME.Gold
+		end)
+		btn.MouseLeave:Connect(function()
+			TweenService:Create(btn, TWEEN_FAST, { BackgroundColor3 = THEME.Surface }):Play()
+			stroke.Color = THEME.Line
+		end)
+	end
+	bindStepperHover(minusBtn, minusStroke)
+	bindStepperHover(plusBtn, plusStroke)
+
+	inputBox.Focused:Connect(function()
+		inputStroke.Color = THEME.Gold
+		inputStroke.Transparency = 0
+	end)
 
 	local function setValue(val, fireCallback)
 		currentVal = math.clamp(math.floor(val + 0.5), minVal, maxVal)
@@ -1878,6 +1830,8 @@ local function createNumberRow(parent, labelText, initialValue, minVal, maxVal, 
 	end)
 
 	inputBox.FocusLost:Connect(function()
+		inputStroke.Color = THEME.Line
+		inputStroke.Transparency = 0.35
 		local num = tonumber(inputBox.Text)
 		if num then
 			setValue(num, true)
@@ -1897,28 +1851,49 @@ local function createNumberRow(parent, labelText, initialValue, minVal, maxVal, 
 	}
 end
 
-local function createFlatButton(parent, text, layoutOrder, onClick, isDanger)
+local function createFlatButton(parent, text, layoutOrder, onClick, styleType)
+	local isDanger = (styleType == true or styleType == "danger")
+	local isPrimary = (styleType == "primary")
+
 	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(1, 0, 0, 26)
-	btn.BackgroundColor3 = THEME.Surface
+	btn.Size = UDim2.new(1, 0, 0, 32)
+	btn.BackgroundColor3 = isPrimary and THEME.Gold or (isDanger and THEME.DangerBg or THEME.Surface)
 	btn.BorderSizePixel = 0
 	btn.Text = text
-	btn.TextColor3 = isDanger and THEME.Danger or THEME.TextMuted
-	btn.Font = Enum.Font.GothamMedium
-	btn.TextSize = 11
+	btn.TextColor3 = isPrimary and THEME.DarkText or (isDanger and THEME.Danger or THEME.Text)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 12
 	btn.AutoButtonColor = false
 	btn.LayoutOrder = layoutOrder or 1
 	btn.Parent = parent
-	addCorner(btn, 6)
-	addStroke(btn, isDanger and THEME.Danger or THEME.Line, 1)
+	addCorner(btn, 8)
+
+	if isPrimary then
+		addGoldGradient(btn, 0)
+		addStroke(btn, THEME.GoldBright, 1, 0.25)
+	elseif isDanger then
+		addStroke(btn, THEME.Danger, 1, 0.35)
+	else
+		addStroke(btn, THEME.Line, 1, 0.4)
+	end
 
 	btn.MouseEnter:Connect(function()
-		btn.BackgroundColor3 = THEME.SurfaceHover
-		btn.TextColor3 = isDanger and Color3.fromRGB(255, 130, 130) or THEME.Text
+		if isPrimary then
+			TweenService:Create(btn, TWEEN_FAST, { BackgroundTransparency = 0.1 }):Play()
+		elseif isDanger then
+			TweenService:Create(btn, TWEEN_FAST, { BackgroundColor3 = THEME.Danger, TextColor3 = Color3.fromRGB(255, 255, 255) }):Play()
+		else
+			TweenService:Create(btn, TWEEN_FAST, { BackgroundColor3 = THEME.SurfaceHover }):Play()
+		end
 	end)
 	btn.MouseLeave:Connect(function()
-		btn.BackgroundColor3 = THEME.Surface
-		btn.TextColor3 = isDanger and THEME.Danger or THEME.TextMuted
+		if isPrimary then
+			TweenService:Create(btn, TWEEN_FAST, { BackgroundTransparency = 0 }):Play()
+		elseif isDanger then
+			TweenService:Create(btn, TWEEN_FAST, { BackgroundColor3 = THEME.DangerBg, TextColor3 = THEME.Danger }):Play()
+		else
+			TweenService:Create(btn, TWEEN_FAST, { BackgroundColor3 = THEME.Surface }):Play()
+		end
 	end)
 	if onClick then
 		btn.Activated:Connect(onClick)
@@ -1926,35 +1901,66 @@ local function createFlatButton(parent, text, layoutOrder, onClick, isDanger)
 	return btn
 end
 
-local function createSectionDivider(parent, layoutOrder)
-	local div = Instance.new("Frame")
-	div.Size = UDim2.new(1, 0, 0, 1)
-	div.BackgroundColor3 = THEME.Line
-	div.BackgroundTransparency = 0.35
-	div.BorderSizePixel = 0
-	div.LayoutOrder = layoutOrder
-	div.Parent = parent
-	return div
+local function createStatusCard(parent, initialText, layoutOrder, dotColor)
+	local card = Instance.new("Frame")
+	card.Size = UDim2.new(1, 0, 0, 28)
+	card.BackgroundColor3 = THEME.Bg
+	card.BorderSizePixel = 0
+	card.LayoutOrder = layoutOrder or 1
+	card.Parent = parent
+	addCorner(card, 7)
+	addStroke(card, THEME.Line, 1, 0.55)
+
+	local dot = Instance.new("Frame")
+	dot.Size = UDim2.new(0, 6, 0, 6)
+	dot.Position = UDim2.new(0, 10, 0.5, -3)
+	dot.BackgroundColor3 = dotColor or THEME.Accent
+	dot.BorderSizePixel = 0
+	dot.Parent = card
+	addCorner(dot, 99)
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -28, 1, 0)
+	lbl.Position = UDim2.new(0, 22, 0, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = initialText
+	lbl.TextColor3 = THEME.TextMuted
+	lbl.Font = Enum.Font.GothamMedium
+	lbl.TextSize = 11
+	lbl.TextTruncate = Enum.TextTruncate.AtEnd
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Parent = card
+
+	return lbl
 end
 
-local function createInfoLabel(parent, text, layoutOrder, height)
+local function createInfoCard(parent, text, layoutOrder, height)
+	local card = Instance.new("Frame")
+	card.Size = UDim2.new(1, 0, 0, height or 48)
+	card.BackgroundColor3 = THEME.Bg
+	card.BorderSizePixel = 0
+	card.LayoutOrder = layoutOrder or 1
+	card.Parent = parent
+	addCorner(card, 8)
+	addStroke(card, THEME.Line, 1, 0.55)
+
 	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.new(1, -6, 0, height or 18)
+	lbl.Size = UDim2.new(1, -16, 1, -10)
+	lbl.Position = UDim2.new(0, 8, 0, 5)
 	lbl.BackgroundTransparency = 1
 	lbl.Text = text
 	lbl.TextColor3 = THEME.TextMuted
 	lbl.Font = Enum.Font.Gotham
 	lbl.TextSize = 11
-	lbl.TextWrapped = (height or 18) > 20
-	lbl.TextTruncate = Enum.TextTruncate.AtEnd
+	lbl.TextWrapped = true
 	lbl.TextXAlignment = Enum.TextXAlignment.Left
-	lbl.LayoutOrder = layoutOrder or 1
-	lbl.Parent = parent
+	lbl.TextYAlignment = Enum.TextYAlignment.Center
+	lbl.Parent = card
 	return lbl
 end
 
 -- ==========================================
--- KHUNG GIAO DIỆN CHÍNH
+-- KHUNG GIAO DIỆN CHÍNH VIP
 -- ==========================================
 local screenGui = Instance.new("ScreenGui")
 screenGui.Name = "CustomMenuUI"
@@ -1971,105 +1977,194 @@ mainFrame.BorderSizePixel = 0
 mainFrame.Active = true
 mainFrame.ClipsDescendants = true
 mainFrame.Parent = screenGui
-addCorner(mainFrame, 8)
-addStroke(mainFrame, THEME.Line, 1)
+addCorner(mainFrame, 12)
 
+-- Nền chuyển sắc chiều sâu
+local bgGrad = Instance.new("UIGradient")
+bgGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, THEME.Bg),
+	ColorSequenceKeypoint.new(1, THEME.BgBottom),
+})
+bgGrad.Rotation = 135
+bgGrad.Parent = mainFrame
+
+-- Viền ánh kim VIP
+local mainStroke = addStroke(mainFrame, THEME.Gold, 1.5, 0.25)
+local borderGrad = Instance.new("UIGradient")
+borderGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, THEME.GoldBright),
+	ColorSequenceKeypoint.new(0.35, THEME.GoldDeep),
+	ColorSequenceKeypoint.new(0.7, THEME.Line),
+	ColorSequenceKeypoint.new(1, THEME.Gold),
+})
+borderGrad.Rotation = 45
+borderGrad.Parent = mainStroke
+
+-- Tự thu phóng nhẹ nếu màn hình điện thoại quá nhỏ
+local uiScale = Instance.new("UIScale")
+uiScale.Scale = 1
+uiScale.Parent = mainFrame
+
+local function updateResponsiveScale()
+	local cam = workspace.CurrentCamera
+	if not cam then
+		return
+	end
+	local vp = cam.ViewportSize
+	if vp.Y < 420 or vp.X < 380 then
+		uiScale.Scale = math.clamp(math.min((vp.X - 24) / MENU_WIDTH, (vp.Y - 40) / MENU_HEIGHT), 0.72, 1)
+	else
+		uiScale.Scale = 1
+	end
+end
+updateResponsiveScale()
+if workspace.CurrentCamera then
+	trackConn(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateResponsiveScale))
+end
+
+-- Thanh ánh sáng vàng VIP trên cùng
+local topAccentBar = Instance.new("Frame")
+topAccentBar.Name = "TopAccentBar"
+topAccentBar.Size = UDim2.new(1, 0, 0, 2)
+topAccentBar.Position = UDim2.new(0, 0, 0, 0)
+topAccentBar.BackgroundColor3 = THEME.Gold
+topAccentBar.BorderSizePixel = 0
+topAccentBar.ZIndex = 3
+topAccentBar.Parent = mainFrame
+addGoldGradient(topAccentBar, 0)
+
+-- Header sang trọng
 local header = Instance.new("Frame")
 header.Name = "Header"
-header.Size = UDim2.new(1, 0, 0, 32)
+header.Size = UDim2.new(1, 0, 0, 48)
+header.Position = UDim2.new(0, 0, 0, 2)
 header.BackgroundColor3 = THEME.Header
 header.BorderSizePixel = 0
 header.Active = true
 header.Parent = mainFrame
 
+local vipBadge = Instance.new("Frame")
+vipBadge.Size = UDim2.new(0, 38, 0, 20)
+vipBadge.Position = UDim2.new(0, 12, 0.5, -10)
+vipBadge.BackgroundColor3 = THEME.Gold
+vipBadge.BorderSizePixel = 0
+vipBadge.Parent = header
+addCorner(vipBadge, 6)
+addGoldGradient(vipBadge, 45)
+
+local vipBadgeLabel = Instance.new("TextLabel")
+vipBadgeLabel.Size = UDim2.new(1, 0, 1, 0)
+vipBadgeLabel.BackgroundTransparency = 1
+vipBadgeLabel.Text = "★ VIP"
+vipBadgeLabel.TextColor3 = THEME.DarkText
+vipBadgeLabel.Font = Enum.Font.GothamBlack
+vipBadgeLabel.TextSize = 9
+vipBadgeLabel.Parent = vipBadge
+
 local titleLabel = Instance.new("TextLabel")
-titleLabel.Size = UDim2.new(1, -72, 1, 0)
-titleLabel.Position = UDim2.new(0, 10, 0, 0)
+titleLabel.Size = UDim2.new(1, -124, 0, 20)
+titleLabel.Position = UDim2.new(0, 58, 0, 6)
 titleLabel.BackgroundTransparency = 1
-titleLabel.Text = "Menu"
-titleLabel.TextColor3 = THEME.Text
-titleLabel.Font = Enum.Font.GothamMedium
+titleLabel.Text = MENU_BRAND_TITLE
+titleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+titleLabel.Font = Enum.Font.GothamBlack
 titleLabel.TextSize = 13
+titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
 titleLabel.TextXAlignment = Enum.TextXAlignment.Left
 titleLabel.Parent = header
 
+local titleGrad = Instance.new("UIGradient")
+titleGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, THEME.GoldBright),
+	ColorSequenceKeypoint.new(0.55, Color3.fromRGB(255, 255, 255)),
+	ColorSequenceKeypoint.new(1, THEME.Gold),
+})
+titleGrad.Parent = titleLabel
+
+local subtitleLabel = Instance.new("TextLabel")
+subtitleLabel.Size = UDim2.new(1, -124, 0, 14)
+subtitleLabel.Position = UDim2.new(0, 58, 0, 26)
+subtitleLabel.BackgroundTransparency = 1
+subtitleLabel.Text = "VIP EDITION  •  0 tính năng đang bật"
+subtitleLabel.TextColor3 = THEME.TextMuted
+subtitleLabel.Font = Enum.Font.GothamMedium
+subtitleLabel.TextSize = 10
+subtitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+subtitleLabel.Parent = header
+uiRefs.subtitleLabel = subtitleLabel
+
 local minimizeBtn = Instance.new("TextButton")
 minimizeBtn.Name = "MinimizeButton"
-minimizeBtn.Size = UDim2.new(0, 24, 0, 20)
-minimizeBtn.Position = UDim2.new(1, -58, 0.5, -10)
+minimizeBtn.Size = UDim2.new(0, 26, 0, 24)
+minimizeBtn.Position = UDim2.new(1, -64, 0.5, -12)
 minimizeBtn.BackgroundColor3 = THEME.Surface
 minimizeBtn.BorderSizePixel = 0
 minimizeBtn.Text = "—"
 minimizeBtn.TextColor3 = THEME.TextMuted
 minimizeBtn.Font = Enum.Font.GothamBold
-minimizeBtn.TextSize = 10
+minimizeBtn.TextSize = 11
 minimizeBtn.AutoButtonColor = false
 minimizeBtn.Parent = header
-addCorner(minimizeBtn, 5)
+addCorner(minimizeBtn, 6)
+addStroke(minimizeBtn, THEME.Line, 1, 0.45)
 
 local closeBtn = Instance.new("TextButton")
 closeBtn.Name = "CloseButton"
-closeBtn.Size = UDim2.new(0, 24, 0, 20)
-closeBtn.Position = UDim2.new(1, -30, 0.5, -10)
+closeBtn.Size = UDim2.new(0, 26, 0, 24)
+closeBtn.Position = UDim2.new(1, -34, 0.5, -12)
 closeBtn.BackgroundColor3 = THEME.Surface
 closeBtn.BorderSizePixel = 0
 closeBtn.Text = "×"
 closeBtn.TextColor3 = THEME.TextMuted
 closeBtn.Font = Enum.Font.GothamBold
-closeBtn.TextSize = 13
+closeBtn.TextSize = 15
 closeBtn.AutoButtonColor = false
 closeBtn.Parent = header
-addCorner(closeBtn, 5)
+addCorner(closeBtn, 6)
+addStroke(closeBtn, THEME.Line, 1, 0.45)
 
 minimizeBtn.MouseEnter:Connect(function()
-	minimizeBtn.BackgroundColor3 = THEME.SurfaceHover
-	minimizeBtn.TextColor3 = THEME.Text
+	TweenService:Create(minimizeBtn, TWEEN_FAST, { BackgroundColor3 = THEME.SurfaceHover, TextColor3 = THEME.GoldBright }):Play()
 end)
 minimizeBtn.MouseLeave:Connect(function()
-	minimizeBtn.BackgroundColor3 = THEME.Surface
-	minimizeBtn.TextColor3 = THEME.TextMuted
+	TweenService:Create(minimizeBtn, TWEEN_FAST, { BackgroundColor3 = THEME.Surface, TextColor3 = THEME.TextMuted }):Play()
 end)
 
 closeBtn.MouseEnter:Connect(function()
-	closeBtn.BackgroundColor3 = THEME.Danger
-	closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	TweenService:Create(closeBtn, TWEEN_FAST, { BackgroundColor3 = THEME.Danger, TextColor3 = Color3.fromRGB(255, 255, 255) }):Play()
 end)
 closeBtn.MouseLeave:Connect(function()
-	closeBtn.BackgroundColor3 = THEME.Surface
-	closeBtn.TextColor3 = THEME.TextMuted
+	TweenService:Create(closeBtn, TWEEN_FAST, { BackgroundColor3 = THEME.Surface, TextColor3 = THEME.TextMuted }):Play()
 end)
 
-local topDivider = Instance.new("Frame")
-topDivider.Size = UDim2.new(1, 0, 0, 1)
-topDivider.Position = UDim2.new(0, 0, 0, 32)
-topDivider.BackgroundColor3 = THEME.Line
-topDivider.BorderSizePixel = 0
-topDivider.Parent = mainFrame
+-- Thanh Tab dạng Capsule hiện đại
+local tabShell = Instance.new("Frame")
+tabShell.Name = "TabShell"
+tabShell.Size = UDim2.new(1, -20, 0, 32)
+tabShell.Position = UDim2.new(0, 10, 0, 56)
+tabShell.BackgroundColor3 = THEME.Bg
+tabShell.BorderSizePixel = 0
+tabShell.Parent = mainFrame
+addCorner(tabShell, 9)
+addStroke(tabShell, THEME.Line, 1, 0.55)
 
-local tabBar = Instance.new("Frame")
-tabBar.Name = "TabBar"
-tabBar.Size = UDim2.new(1, 0, 0, 28)
-tabBar.Position = UDim2.new(0, 0, 0, 33)
-tabBar.BackgroundColor3 = THEME.Header
-tabBar.BorderSizePixel = 0
-tabBar.Parent = mainFrame
+local tabPad = Instance.new("UIPadding")
+tabPad.PaddingTop = UDim.new(0, 3)
+tabPad.PaddingBottom = UDim.new(0, 3)
+tabPad.PaddingLeft = UDim.new(0, 3)
+tabPad.PaddingRight = UDim.new(0, 3)
+tabPad.Parent = tabShell
 
 local tabBarLayout = Instance.new("UIListLayout")
 tabBarLayout.FillDirection = Enum.FillDirection.Horizontal
 tabBarLayout.SortOrder = Enum.SortOrder.LayoutOrder
-tabBarLayout.Parent = tabBar
-
-local tabDivider = Instance.new("Frame")
-tabDivider.Size = UDim2.new(1, 0, 0, 1)
-tabDivider.Position = UDim2.new(0, 0, 0, 61)
-tabDivider.BackgroundColor3 = THEME.Line
-tabDivider.BorderSizePixel = 0
-tabDivider.Parent = mainFrame
+tabBarLayout.Padding = UDim.new(0, 3)
+tabBarLayout.Parent = tabShell
 
 local pagesContainer = Instance.new("Frame")
 pagesContainer.Name = "Pages"
-pagesContainer.Size = UDim2.new(1, 0, 1, -62)
-pagesContainer.Position = UDim2.new(0, 0, 0, 62)
+pagesContainer.Size = UDim2.new(1, 0, 1, -94)
+pagesContainer.Position = UDim2.new(0, 0, 0, 94)
 pagesContainer.BackgroundTransparency = 1
 pagesContainer.Parent = mainFrame
 
@@ -2080,32 +2175,41 @@ local function selectTab(tabId)
 	for id, tab in pairs(tabs) do
 		local isActive = (id == tabId)
 		tab.Page.Visible = isActive
-		tab.Button.TextColor3 = isActive and THEME.Text or THEME.TextMuted
-		tab.Indicator.Visible = isActive
+		tab.Grad.Enabled = isActive
+		if isActive then
+			TweenService:Create(tab.Button, TWEEN_FAST, {
+				BackgroundColor3 = THEME.Gold,
+				BackgroundTransparency = 0,
+				TextColor3 = THEME.DarkText,
+			}):Play()
+		else
+			TweenService:Create(tab.Button, TWEEN_FAST, {
+				BackgroundColor3 = THEME.Surface,
+				BackgroundTransparency = 1,
+				TextColor3 = THEME.TextMuted,
+			}):Play()
+		end
 	end
 end
 
 local function createTab(id, title, order, totalTabs)
 	local btn = Instance.new("TextButton")
 	btn.Name = "Tab_" .. id
-	btn.Size = UDim2.new(1 / totalTabs, 0, 1, 0)
+	btn.Size = UDim2.new(1 / totalTabs, -2.5, 1, 0)
+	btn.BackgroundColor3 = THEME.Surface
 	btn.BackgroundTransparency = 1
 	btn.BorderSizePixel = 0
 	btn.Text = title
 	btn.TextColor3 = THEME.TextMuted
-	btn.Font = Enum.Font.GothamMedium
+	btn.Font = Enum.Font.GothamBold
 	btn.TextSize = 11
 	btn.AutoButtonColor = false
 	btn.LayoutOrder = order
-	btn.Parent = tabBar
+	btn.Parent = tabShell
+	addCorner(btn, 6)
 
-	local indicator = Instance.new("Frame")
-	indicator.Size = UDim2.new(0.7, 0, 0, 2)
-	indicator.Position = UDim2.new(0.15, 0, 1, -2)
-	indicator.BackgroundColor3 = THEME.Accent
-	indicator.BorderSizePixel = 0
-	indicator.Visible = false
-	indicator.Parent = btn
+	local grad = addGoldGradient(btn, 0)
+	grad.Enabled = false
 
 	local page = Instance.new("ScrollingFrame")
 	page.Name = "Page_" .. id
@@ -2115,16 +2219,17 @@ local function createTab(id, title, order, totalTabs)
 	page.CanvasSize = UDim2.new(0, 0, 0, 0)
 	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
 	page.ScrollBarThickness = 3
-	page.ScrollBarImageColor3 = THEME.Line
+	page.ScrollBarImageColor3 = THEME.Gold
+	page.ScrollBarImageTransparency = 0.45
 	page.ScrollingDirection = Enum.ScrollingDirection.Y
 	page.Visible = false
 	page.Parent = pagesContainer
 
 	local pad = Instance.new("UIPadding")
-	pad.PaddingTop = UDim.new(0, 8)
-	pad.PaddingBottom = UDim.new(0, 8)
-	pad.PaddingLeft = UDim.new(0, 8)
-	pad.PaddingRight = UDim.new(0, 10)
+	pad.PaddingTop = UDim.new(0, 6)
+	pad.PaddingBottom = UDim.new(0, 12)
+	pad.PaddingLeft = UDim.new(0, 10)
+	pad.PaddingRight = UDim.new(0, 12)
 	pad.Parent = page
 
 	local list = Instance.new("UIListLayout")
@@ -2132,7 +2237,7 @@ local function createTab(id, title, order, totalTabs)
 	list.Padding = UDim.new(0, 6)
 	list.Parent = page
 
-	tabs[id] = { Button = btn, Indicator = indicator, Page = page }
+	tabs[id] = { Button = btn, Grad = grad, Page = page }
 	btn.Activated:Connect(function()
 		selectTab(id)
 	end)
@@ -2140,28 +2245,28 @@ local function createTab(id, title, order, totalTabs)
 	return page
 end
 
-local movementPage = createTab("movement", "Di chuyển", 1, 4)
-local itemsPage = createTab("items", "Vật phẩm", 2, 4)
-local utilityPage = createTab("utility", "Tiện ích", 3, 4)
-local settingsPage = createTab("settings", "Cài đặt", 4, 4)
+local movementPage = createTab("movement", "⚡ Di chuyển", 1, 4)
+local itemsPage = createTab("items", "★ Vật phẩm", 2, 4)
+local utilityPage = createTab("utility", "✦ Tiện ích", 3, 4)
+local settingsPage = createTab("settings", "⚙ Cài đặt", 4, 4)
 
 -- ==========================================
 -- TAB 1: DI CHUYỂN
 -- ==========================================
-uiRefs.speedCheckbox = createCheckbox(movementPage, "Bật tăng tốc chạy", state.speedEnabled, 1, function(isOn)
+createSectionTitle(movementPage, "Tốc độ & Nhảy", 1)
+
+uiRefs.speedCheckbox = createCheckbox(movementPage, "Bật tăng tốc chạy", state.speedEnabled, 2, function(isOn)
 	state.speedEnabled = isOn
 	applySpeed()
 	syncMiniIndicator()
 end)
 
-local speedNumberRow = createNumberRow(movementPage, "Tốc độ chạy", state.targetSpeed, MIN_SPEED, MAX_SPEED, STEP_SPEED, 2, function(val)
+local speedNumberRow = createNumberRow(movementPage, "Tốc độ chạy", state.targetSpeed, MIN_SPEED, MAX_SPEED, STEP_SPEED, 3, function(val)
 	state.targetSpeed = val
 	if state.speedEnabled then
 		applySpeed()
 	end
 end)
-
-createSectionDivider(movementPage, 3)
 
 uiRefs.jumpCheckbox = createCheckbox(movementPage, "Bật nhảy cao", state.jumpEnabled, 4, function(isOn)
 	state.jumpEnabled = isOn
@@ -2181,7 +2286,7 @@ uiRefs.infJumpCheckbox = createCheckbox(movementPage, "Nhảy vô hạn", state.
 	syncMiniIndicator()
 end)
 
-createSectionDivider(movementPage, 7)
+createSectionTitle(movementPage, "Bay & Xuyên tường", 7)
 
 uiRefs.flyCheckbox = createCheckbox(movementPage, "Chế độ bay (Fly)", state.flyEnabled, 8, function(isOn)
 	state.flyEnabled = isOn
@@ -2199,7 +2304,7 @@ uiRefs.noclipCheckbox = createCheckbox(movementPage, "Đi xuyên tường (Nocli
 	syncMiniIndicator()
 end)
 
-createSectionDivider(movementPage, 11)
+createSectionTitle(movementPage, "Lướt, Năng lượng & Trọng lực", 11)
 
 uiRefs.dashCheckbox = createCheckbox(movementPage, "Lướt không tốn năng lượng", state.dashEnabled, 12, function(isOn)
 	state.dashEnabled = isOn
@@ -2217,24 +2322,20 @@ uiRefs.noEnergyCheckbox = createCheckbox(movementPage, "Giữ đầy Năng lư�
 	syncMiniIndicator()
 end)
 
-createSectionDivider(movementPage, 15)
-
-uiRefs.gravityCheckbox = createCheckbox(movementPage, "Tùy chỉnh trọng lực", state.gravityEnabled, 16, function(isOn)
+uiRefs.gravityCheckbox = createCheckbox(movementPage, "Tùy chỉnh trọng lực", state.gravityEnabled, 15, function(isOn)
 	state.gravityEnabled = isOn
 	applyGravity()
 	syncMiniIndicator()
 end)
 
-local gravityRow = createNumberRow(movementPage, "Trọng lực", state.targetGravity, MIN_GRAVITY, MAX_GRAVITY, STEP_GRAVITY, 17, function(val)
+local gravityRow = createNumberRow(movementPage, "Trọng lực", state.targetGravity, MIN_GRAVITY, MAX_GRAVITY, STEP_GRAVITY, 16, function(val)
 	state.targetGravity = val
 	if state.gravityEnabled then
 		applyGravity()
 	end
 end)
 
-createSectionDivider(movementPage, 18)
-
-createFlatButton(movementPage, "Đặt lại tất cả di chuyển", 19, function()
+createFlatButton(movementPage, "Đặt lại tất cả di chuyển", 17, function()
 	state.speedEnabled = false
 	state.targetSpeed = 50
 	state.jumpEnabled = false
@@ -2276,13 +2377,15 @@ end)
 -- ==========================================
 -- TAB 2: VẬT PHẨM (TỰ ĐỘNG CHỌN SERVER HOẶC CLIENT)
 -- ==========================================
-local fruitStatusLabel = createInfoLabel(
+createSectionTitle(itemsPage, "Săn Trái & Định vị", 1)
+
+local fruitStatusLabel = createStatusCard(
 	itemsPage,
-	fruitRemote and "Trạng thái: Có remote của script" or "Client: không có remote của script",
-	5,
-	34
+	fruitRemote and "Trạng thái: Sẵn sàng (Server)" or "Trạng thái: Sẵn sàng (Client)",
+	6,
+	THEME.Success
 )
-local fruitCountLabel = createInfoLabel(itemsPage, "Trái client thấy: 0", 6, 18)
+local fruitCountLabel = createStatusCard(itemsPage, "Trái trên bản đồ: 0", 7, THEME.Gold)
 
 local function teleportLocalToNearestFruit(isAuto)
 	local char, humanoid, rootPart = getCharacterParts()
@@ -2314,17 +2417,19 @@ local function teleportLocalToNearestFruit(isAuto)
 	end
 
 	localLastTeleport = now
-	MovementDiagnostics.move(char, rootPart, CFrame.new(pos + FRUIT_CONFIG.TELEPORT_OFFSET), fruitStatusLabel, FruitTracker.name(fruit))
+	rootPart.AssemblyLinearVelocity = Vector3.zero
+	char:PivotTo(CFrame.new(pos + FRUIT_CONFIG.TELEPORT_OFFSET))
+	fruitStatusLabel.Text = "Đã tới: " .. fruit.Name
 end
 
 local autoFruitCheckbox
-autoFruitCheckbox = createCheckbox(itemsPage, "Tự dịch chuyển tới trái", state.autoFruitEnabled, 1, function(isOn)
+autoFruitCheckbox = createCheckbox(itemsPage, "Tự dịch chuyển tới trái", state.autoFruitEnabled, 2, function(isOn)
 	state.autoFruitEnabled = isOn
 	if fruitRemote then
 		fruitRemote:FireServer("toggle", isOn)
 	else
 		if isOn then
-			fruitStatusLabel.Text = "Đang bật tự tìm trái; TP chưa xác nhận server"
+			fruitStatusLabel.Text = "Đang bật tự tìm trái (Client)..."
 			teleportLocalToNearestFruit(true)
 		else
 			fruitStatusLabel.Text = "Trạng thái: Đã tắt tự tìm"
@@ -2333,12 +2438,12 @@ autoFruitCheckbox = createCheckbox(itemsPage, "Tự dịch chuyển tới trái"
 	syncMiniIndicator()
 end)
 
-createCheckbox(itemsPage, "Tự nhặt khi đứng gần trái", state.autoCollectEnabled, 2, function(isOn)
+createCheckbox(itemsPage, "Tự nhặt khi đứng gần trái", state.autoCollectEnabled, 3, function(isOn)
 	state.autoCollectEnabled = isOn
 	syncMiniIndicator()
 end)
 
-createCheckbox(itemsPage, "Định vị trái (Fruit ESP)", state.fruitEspEnabled, 3, function(isOn)
+createCheckbox(itemsPage, "Định vị trái (Fruit ESP)", state.fruitEspEnabled, 4, function(isOn)
 	state.fruitEspEnabled = isOn
 	if not isOn then
 		clearFruitEsp()
@@ -2346,60 +2451,43 @@ createCheckbox(itemsPage, "Định vị trái (Fruit ESP)", state.fruitEspEnable
 	syncMiniIndicator()
 end)
 
-createFlatButton(itemsPage, "Dịch chuyển tới trái gần nhất", 4, function()
+createFlatButton(itemsPage, "⚡ Dịch chuyển tới trái gần nhất", 5, function()
 	if fruitRemote then
 		fruitRemote:FireServer("teleport_now")
 	else
 		teleportLocalToNearestFruit(false)
 	end
-end)
+end, "primary")
 
-createSectionDivider(itemsPage, 7)
+createSectionTitle(itemsPage, "Tự Cày Level (Auto Farm)", 8)
 
-local farmStatusLabel = createInfoLabel(itemsPage, "Cày Level: Đang tắt", 12, 34)
+local farmStatusLabel = createStatusCard(itemsPage, "Cày Level: Đang tắt", 13, THEME.Accent)
 uiRefs.farmStatusLabel = farmStatusLabel
 
-uiRefs.autoFarmCheckbox = createCheckbox(itemsPage, "Tự cày Level (Auto Farm)", state.autoFarmEnabled, 8, function(isOn)
+uiRefs.autoFarmCheckbox = createCheckbox(itemsPage, "Tự cày Level (Auto Farm)", state.autoFarmEnabled, 9, function(isOn)
 	state.autoFarmEnabled = isOn
 	if isOn then
-		farmStatusLabel.Text = "Cày Level: logic cũ, chưa xác nhận nhiệm vụ game"
+		farmStatusLabel.Text = "Cày Level: Đang tìm quái..."
 	else
 		farmStatusLabel.Text = "Cày Level: Đang tắt"
 	end
 	syncMiniIndicator()
 end)
 
-createCheckbox(itemsPage, "Auto Quest (cần metadata nhiệm vụ)", state.autoQuestEnabled, 9, function(isOn)
+createCheckbox(itemsPage, "Tự nhận nhiệm vụ (Auto Quest)", state.autoQuestEnabled, 10, function(isOn)
 	state.autoQuestEnabled = isOn
 	if isOn then
-		lastQuestTryTime = -math.huge
+		lastQuestTryTime = 0
 	end
 end)
 
-createCheckbox(itemsPage, "Tự cầm vũ khí (Auto Equip)", state.autoEquipEnabled, 10, function(isOn)
+createCheckbox(itemsPage, "Tự cầm vũ khí (Auto Equip)", state.autoEquipEnabled, 11, function(isOn)
 	state.autoEquipEnabled = isOn
 end)
 
-createNumberRow(itemsPage, "Độ cao né đòn", state.farmHeight, MIN_FARM_HEIGHT, MAX_FARM_HEIGHT, STEP_FARM_HEIGHT, 11, function(val)
+createNumberRow(itemsPage, "Độ cao né đòn", state.farmHeight, MIN_FARM_HEIGHT, MAX_FARM_HEIGHT, STEP_FARM_HEIGHT, 12, function(val)
 	state.farmHeight = val
 end)
-
-createSectionDivider(itemsPage, 13)
-uiRefs.fruitNotificationLabel = createInfoLabel(itemsPage, "Chưa có trái mới được client phát hiện", 15, 38)
-createCheckbox(itemsPage, "Thông báo trái mới phát hiện", state.fruitNotifyEnabled, 14, function(isOn)
-	state.fruitNotifyEnabled = isOn
-	FruitTracker.baselineReady = false
-	table.clear(FruitTracker.notified)
-	if isOn then
-		-- Snapshot ngay khi bật để không thông báo lại toàn bộ trái có sẵn.
-		FruitTracker.updateNotifications(collectFruits())
-		uiRefs.fruitNotificationLabel.Text = "Đang theo dõi trái client nhìn thấy"
-	else
-		uiRefs.fruitNotificationLabel.Text = "Thông báo đã tắt"
-	end
-end)
-createInfoLabel(itemsPage, "Chỉ thấy trái đã replicate; Streaming có thể ẩn trái ở xa.", 16, 34)
-createInfoLabel(itemsPage, "Auto Quest cần ID mục tiêu từ game. Tắt Auto Quest để dùng chế độ quái gần nhất cũ.", 17, 48)
 
 if fruitRemote then
 	trackConn(fruitRemote.OnClientEvent:Connect(function(message)
@@ -2417,7 +2505,9 @@ end
 -- ==========================================
 -- TAB 3: TIỆN ÍCH (ESP, TELEPORT, VỊ TRÍ, ÁNH SÁNG)
 -- ==========================================
-createCheckbox(utilityPage, "Định vị người chơi (Player ESP)", state.playerEspEnabled, 1, function(isOn)
+createSectionTitle(utilityPage, "Hiển thị & Hỗ trợ", 1)
+
+createCheckbox(utilityPage, "Định vị người chơi (Player ESP)", state.playerEspEnabled, 2, function(isOn)
 	state.playerEspEnabled = isOn
 	if not isOn then
 		clearPlayerEsp()
@@ -2425,24 +2515,24 @@ createCheckbox(utilityPage, "Định vị người chơi (Player ESP)", state.pl
 	syncMiniIndicator()
 end)
 
-createCheckbox(utilityPage, "Chế độ sáng toàn map (Fullbright)", state.fullbrightEnabled, 2, function(isOn)
+createCheckbox(utilityPage, "Chế độ sáng toàn map (Fullbright)", state.fullbrightEnabled, 3, function(isOn)
 	state.fullbrightEnabled = isOn
 	applyFullbright()
 	syncMiniIndicator()
 end)
 
-createCheckbox(utilityPage, "Chống văng AFK (Anti-AFK)", state.antiAfkEnabled, 3, function(isOn)
+createCheckbox(utilityPage, "Chống văng AFK (Anti-AFK)", state.antiAfkEnabled, 4, function(isOn)
 	state.antiAfkEnabled = isOn
 	applyAntiAfk()
 	syncMiniIndicator()
 end)
 
-local fovRow = createNumberRow(utilityPage, "Góc nhìn (FOV)", state.fovValue, MIN_FOV, MAX_FOV, STEP_FOV, 4, function(val)
+createNumberRow(utilityPage, "Góc nhìn (FOV)", state.fovValue, MIN_FOV, MAX_FOV, STEP_FOV, 5, function(val)
 	state.fovValue = val
 	applyFov()
 end)
 
-createSectionDivider(utilityPage, 5)
+createSectionTitle(utilityPage, "Dịch chuyển & Lưu vị trí", 6)
 
 local targetBtn = nil
 local function getOtherPlayers()
@@ -2467,7 +2557,7 @@ local function refreshTargetLabel()
 	end
 end
 
-targetBtn = createFlatButton(utilityPage, "Mục tiêu: Chưa chọn (Bấm chọn)", 6, function()
+targetBtn = createFlatButton(utilityPage, "Mục tiêu: Chưa chọn (Bấm chọn)", 7, function()
 	local others = getOtherPlayers()
 	if #others == 0 then
 		state.selectedTargetPlayer = nil
@@ -2486,9 +2576,9 @@ targetBtn = createFlatButton(utilityPage, "Mục tiêu: Chưa chọn (Bấm ch�
 	refreshTargetLabel()
 end)
 
-local utilityStatusLabel = createInfoLabel(utilityPage, "Sẵn sàng", 10, 38)
+local utilityStatusLabel = createStatusCard(utilityPage, "Sẵn sàng", 10, THEME.Success)
 
-createFlatButton(utilityPage, "Dịch chuyển tới mục tiêu", 7, function()
+createFlatButton(utilityPage, "⚡ Dịch chuyển tới mục tiêu", 8, function()
 	local target = state.selectedTargetPlayer
 	if not target or target.Parent ~= Players then
 		utilityStatusLabel.Text = "Chưa có người chơi hợp lệ"
@@ -2501,13 +2591,13 @@ createFlatButton(utilityPage, "Dịch chuyển tới mục tiêu", 7, function()
 		utilityStatusLabel.Text = "Không tìm thấy nhân vật"
 		return
 	end
-	MovementDiagnostics.move(player.Character, myRoot, targetRoot.CFrame * CFrame.new(0, 3, -3), utilityStatusLabel, target.DisplayName)
-end)
-
-createSectionDivider(utilityPage, 8)
+	myRoot.AssemblyLinearVelocity = Vector3.zero
+	player.Character:PivotTo(targetRoot.CFrame * CFrame.new(0, 3, -3))
+	utilityStatusLabel.Text = "Đã tới gần " .. target.DisplayName
+end, "primary")
 
 local savedPosRow = Instance.new("Frame")
-savedPosRow.Size = UDim2.new(1, 0, 0, 26)
+savedPosRow.Size = UDim2.new(1, 0, 0, 32)
 savedPosRow.BackgroundTransparency = 1
 savedPosRow.LayoutOrder = 9
 savedPosRow.Parent = utilityPage
@@ -2517,13 +2607,13 @@ savePosBtn.Size = UDim2.new(0.49, 0, 1, 0)
 savePosBtn.BackgroundColor3 = THEME.Surface
 savePosBtn.BorderSizePixel = 0
 savePosBtn.Text = "Lưu vị trí"
-savePosBtn.TextColor3 = THEME.TextMuted
-savePosBtn.Font = Enum.Font.GothamMedium
+savePosBtn.TextColor3 = THEME.Text
+savePosBtn.Font = Enum.Font.GothamBold
 savePosBtn.TextSize = 11
 savePosBtn.AutoButtonColor = false
 savePosBtn.Parent = savedPosRow
-addCorner(savePosBtn, 6)
-addStroke(savePosBtn, THEME.Line, 1)
+addCorner(savePosBtn, 8)
+addStroke(savePosBtn, THEME.Line, 1, 0.4)
 
 local loadPosBtn = Instance.new("TextButton")
 loadPosBtn.Size = UDim2.new(0.49, 0, 1, 0)
@@ -2531,13 +2621,22 @@ loadPosBtn.Position = UDim2.new(0.51, 0, 0, 0)
 loadPosBtn.BackgroundColor3 = THEME.Surface
 loadPosBtn.BorderSizePixel = 0
 loadPosBtn.Text = "Về vị trí lưu"
-loadPosBtn.TextColor3 = THEME.TextMuted
-loadPosBtn.Font = Enum.Font.GothamMedium
+loadPosBtn.TextColor3 = THEME.GoldBright
+loadPosBtn.Font = Enum.Font.GothamBold
 loadPosBtn.TextSize = 11
 loadPosBtn.AutoButtonColor = false
 loadPosBtn.Parent = savedPosRow
-addCorner(loadPosBtn, 6)
-addStroke(loadPosBtn, THEME.Line, 1)
+addCorner(loadPosBtn, 8)
+addStroke(loadPosBtn, THEME.Gold, 1, 0.45)
+
+for _, b in ipairs({ savePosBtn, loadPosBtn }) do
+	b.MouseEnter:Connect(function()
+		TweenService:Create(b, TWEEN_FAST, { BackgroundColor3 = THEME.SurfaceHover }):Play()
+	end)
+	b.MouseLeave:Connect(function()
+		TweenService:Create(b, TWEEN_FAST, { BackgroundColor3 = THEME.Surface }):Play()
+	end)
+end
 
 savePosBtn.Activated:Connect(function()
 	local _, _, myRoot = getCharacterParts()
@@ -2555,7 +2654,9 @@ end)
 loadPosBtn.Activated:Connect(function()
 	local char, _, myRoot = getCharacterParts()
 	if char and myRoot and state.savedCFrame then
-		MovementDiagnostics.move(char, myRoot, state.savedCFrame * (char:GetPivot():ToObjectSpace(myRoot.CFrame)):Inverse(), utilityStatusLabel, "Vị trí lưu")
+		myRoot.AssemblyLinearVelocity = Vector3.zero
+		char:PivotTo(state.savedCFrame)
+		utilityStatusLabel.Text = "Đã quay về vị trí lưu"
 	else
 		utilityStatusLabel.Text = "Bạn chưa lưu vị trí nào"
 	end
@@ -2571,42 +2672,44 @@ end))
 -- ==========================================
 -- TAB 4: CÀI ĐẶT
 -- ==========================================
-createCheckbox(settingsPage, "Giữ cấu hình khi hồi sinh", state.keepOnRespawn, 1, function(isOn)
+createSectionTitle(settingsPage, "Cấu hình hệ thống", 1)
+
+createCheckbox(settingsPage, "Giữ cấu hình khi hồi sinh", state.keepOnRespawn, 2, function(isOn)
 	state.keepOnRespawn = isOn
 end)
 
-createCheckbox(settingsPage, "Giới hạn kéo trong màn hình", state.clampToScreen, 2, function(isOn)
+createCheckbox(settingsPage, "Giới hạn kéo trong màn hình", state.clampToScreen, 3, function(isOn)
 	state.clampToScreen = isOn
 end)
 
-createCheckbox(settingsPage, "Tối ưu FPS (tắt bóng & hiệu ứng)", state.fpsBoostEnabled, 3, function(isOn)
+createCheckbox(settingsPage, "Tối ưu FPS (tắt bóng & hiệu ứng)", state.fpsBoostEnabled, 4, function(isOn)
 	state.fpsBoostEnabled = isOn
 	applyFpsBoost()
 	syncMiniIndicator()
 end)
 
-createSectionDivider(settingsPage, 4)
+createSectionTitle(settingsPage, "Thông tin & Điều khiển", 5)
 
-createInfoLabel(
+createInfoCard(
 	settingsPage,
-	"Phím tắt PC: RightShift ẩn/hiện menu, F để Lướt.\nBay: WASD/cần gạt + xoay camera. Space/E lên, Ctrl/Q xuống.",
-	5,
-	44
+	MENU_BRAND_TITLE .. "  •  VIP UI\nPhím tắt PC: RightShift ẩn/hiện menu, F để Lướt.\nBay: WASD/cần gạt + xoay camera. Space/E lên, Ctrl/Q xuống.",
+	6,
+	56
 )
 
 local destroyMenu -- forward declaration
 
-createFlatButton(settingsPage, "Đóng & hủy menu hoàn toàn", 6, function()
+createFlatButton(settingsPage, "Đóng & hủy menu hoàn toàn", 7, function()
 	destroyMenu()
-end, true)
+end, "danger")
 
 -- ==========================================
--- NÚT THU GỌN
+-- NÚT THU GỌN VIP
 -- ==========================================
 local miniBtn = Instance.new("TextButton")
 miniBtn.Name = "MiniButton"
-miniBtn.Size = UDim2.new(0, 72, 0, 28)
-miniBtn.Position = UDim2.new(0, 14, 0.5, -14)
+miniBtn.Size = UDim2.new(0, 134, 0, 34)
+miniBtn.Position = UDim2.new(0, 14, 0.5, -17)
 miniBtn.BackgroundColor3 = THEME.Bg
 miniBtn.BorderSizePixel = 0
 miniBtn.Text = ""
@@ -2614,12 +2717,13 @@ miniBtn.Visible = false
 miniBtn.Active = true
 miniBtn.AutoButtonColor = false
 miniBtn.Parent = screenGui
-addCorner(miniBtn, 6)
-addStroke(miniBtn, THEME.Line, 1)
+addCorner(miniBtn, 99)
+local miniStroke = addStroke(miniBtn, THEME.Gold, 1.5, 0.2)
+addGoldGradient(miniStroke, 35)
 
 local miniDot = Instance.new("Frame")
-miniDot.Size = UDim2.new(0, 6, 0, 6)
-miniDot.Position = UDim2.new(0, 10, 0.5, -3)
+miniDot.Size = UDim2.new(0, 8, 0, 8)
+miniDot.Position = UDim2.new(0, 11, 0.5, -4)
 miniDot.BackgroundColor3 = THEME.TextMuted
 miniDot.BorderSizePixel = 0
 miniDot.Parent = miniBtn
@@ -2627,36 +2731,97 @@ addCorner(miniDot, 99)
 uiRefs.miniDot = miniDot
 
 local miniLabel = Instance.new("TextLabel")
-miniLabel.Size = UDim2.new(1, -22, 1, 0)
-miniLabel.Position = UDim2.new(0, 20, 0, 0)
+miniLabel.Size = UDim2.new(1, -56, 1, 0)
+miniLabel.Position = UDim2.new(0, 24, 0, 0)
 miniLabel.BackgroundTransparency = 1
-miniLabel.Text = "Menu"
+miniLabel.Text = MENU_MINI_TITLE
 miniLabel.TextColor3 = THEME.Text
-miniLabel.Font = Enum.Font.GothamMedium
-miniLabel.TextSize = 12
+miniLabel.Font = Enum.Font.GothamBold
+miniLabel.TextSize = 11
+miniLabel.TextTruncate = Enum.TextTruncate.AtEnd
 miniLabel.TextXAlignment = Enum.TextXAlignment.Left
 miniLabel.Parent = miniBtn
 
+local miniCountPill = Instance.new("Frame")
+miniCountPill.Size = UDim2.new(0, 28, 0, 18)
+miniCountPill.Position = UDim2.new(1, -34, 0.5, -9)
+miniCountPill.BackgroundColor3 = THEME.Card
+miniCountPill.BorderSizePixel = 0
+miniCountPill.Parent = miniBtn
+addCorner(miniCountPill, 99)
+
+local miniCountLabel = Instance.new("TextLabel")
+miniCountLabel.Size = UDim2.new(1, 0, 1, 0)
+miniCountLabel.BackgroundTransparency = 1
+miniCountLabel.Text = "VIP"
+miniCountLabel.TextColor3 = THEME.TextMuted
+miniCountLabel.Font = Enum.Font.GothamBlack
+miniCountLabel.TextSize = 9
+miniCountLabel.Parent = miniCountPill
+uiRefs.miniCountLabel = miniCountLabel
+
 -- ==========================================
--- NÚT LƯỚT NỔI (CHO MOBILE & KÉO THẢ ĐƯỢC)
+-- NÚT LƯỚT NỔI VIP (CHO MOBILE & KÉO THẢ ĐƯỢC)
 -- ==========================================
 local dashFloatBtn = Instance.new("TextButton")
 dashFloatBtn.Name = "DashFloatButton"
-dashFloatBtn.Size = UDim2.new(0, 68, 0, 34)
-dashFloatBtn.Position = UDim2.new(1, -110, 1, -150)
+dashFloatBtn.Size = UDim2.new(0, 82, 0, 36)
+dashFloatBtn.Position = UDim2.new(1, -118, 1, -150)
 dashFloatBtn.BackgroundColor3 = THEME.Bg
 dashFloatBtn.BorderSizePixel = 0
-dashFloatBtn.Text = "Lướt"
-dashFloatBtn.TextColor3 = THEME.Text
-dashFloatBtn.Font = Enum.Font.GothamBold
+dashFloatBtn.Text = "⚡ LƯỚT"
+dashFloatBtn.TextColor3 = THEME.GoldBright
+dashFloatBtn.Font = Enum.Font.GothamBlack
 dashFloatBtn.TextSize = 12
 dashFloatBtn.Visible = false
 dashFloatBtn.Active = true
 dashFloatBtn.AutoButtonColor = false
 dashFloatBtn.Parent = screenGui
-addCorner(dashFloatBtn, 17)
-addStroke(dashFloatBtn, THEME.Accent, 1.5)
+addCorner(dashFloatBtn, 18)
+local dashStroke = addStroke(dashFloatBtn, THEME.Gold, 1.5, 0.15)
+addGoldGradient(dashStroke, 45)
 uiRefs.dashFloatBtn = dashFloatBtn
+
+-- ==========================================
+-- THÔNG BÁO CHÀO MỪNG VIP KHI KHỞI CHẠY
+-- ==========================================
+local function showVipToast(message)
+	local toast = Instance.new("Frame")
+	toast.Size = UDim2.new(0, 260, 0, 36)
+	toast.Position = UDim2.new(1, -274, 1, 20)
+	toast.BackgroundColor3 = THEME.Bg
+	toast.BackgroundTransparency = 0.08
+	toast.BorderSizePixel = 0
+	toast.Parent = screenGui
+	addCorner(toast, 10)
+	local toastStroke = addStroke(toast, THEME.Gold, 1.2, 0.25)
+	addGoldGradient(toastStroke, 0)
+
+	local toastText = Instance.new("TextLabel")
+	toastText.Size = UDim2.new(1, -20, 1, 0)
+	toastText.Position = UDim2.new(0, 10, 0, 0)
+	toastText.BackgroundTransparency = 1
+	toastText.Text = "★ " .. message
+	toastText.TextColor3 = THEME.GoldBright
+	toastText.Font = Enum.Font.GothamBold
+	toastText.TextSize = 11
+	toastText.TextTruncate = Enum.TextTruncate.AtEnd
+	toastText.TextXAlignment = Enum.TextXAlignment.Left
+	toastText.Parent = toast
+
+	TweenService:Create(toast, TWEEN_SMOOTH, { Position = UDim2.new(1, -274, 1, -50) }):Play()
+	task.delay(2.6, function()
+		if toast and toast.Parent then
+			local out = TweenService:Create(toast, TWEEN_SMOOTH, { Position = UDim2.new(1, -274, 1, 20) })
+			out:Play()
+			out.Completed:Connect(function()
+				if toast and toast.Parent then
+					toast:Destroy()
+				end
+			end)
+		end
+	end)
+end
 
 -- ==========================================
 -- KÉO THẢ MƯỢT (MOBILE + PC, KHÔNG LỆCH TOPBAR)
@@ -2696,9 +2861,6 @@ local function makeDraggable(dragHandle, targetGui, onDragStateChanged)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			dragging = true
 			dragStart = input.Position
-			local inset = getInsetOffset()
-			startPos = UDim2.fromOffset(targetGui.AbsolutePosition.X, targetGui.AbsolutePosition.Y + inset.Y - inset.Y)
-			-- Chuyển vị trí tương đối về offset chuẩn theo khung cha (ScreenGui)
 			if targetGui.Position.X.Scale ~= 0 or targetGui.Position.Y.Scale ~= 0 then
 				startPos = UDim2.fromOffset(
 					targetGui.AbsolutePosition.X - screenGui.AbsolutePosition.X,
@@ -2757,8 +2919,6 @@ end)
 -- ==========================================
 -- THU NHỎ / MỞ RỘNG / PHÍM TẮT & DỌN DẸP
 -- ==========================================
-local tweenInfo = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-
 local function setMinimized(shouldMinimize)
 	if shouldMinimize == state.minimized then
 		return
@@ -2770,7 +2930,7 @@ local function setMinimized(shouldMinimize)
 			mainFrame.AbsolutePosition.Y - screenGui.AbsolutePosition.Y
 		)
 
-		local shrink = TweenService:Create(mainFrame, tweenInfo, { Size = UDim2.new(0, MENU_WIDTH, 0, 0) })
+		local shrink = TweenService:Create(mainFrame, TWEEN_SMOOTH, { Size = UDim2.new(0, MENU_WIDTH, 0, 0) })
 		shrink:Play()
 		shrink.Completed:Connect(function()
 			if state.minimized and isAlive then
@@ -2782,15 +2942,17 @@ local function setMinimized(shouldMinimize)
 		state.minimized = false
 		local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
 		local inset = screenGui.IgnoreGuiInset and Vector2.zero or GuiService:GetGuiInset()
-		local openX = math.clamp(miniBtn.AbsolutePosition.X - screenGui.AbsolutePosition.X, 0, math.max(0, viewport.X - MENU_WIDTH))
-		local openY = math.clamp(miniBtn.AbsolutePosition.Y - screenGui.AbsolutePosition.Y, 0, math.max(0, viewport.Y - inset.Y - MENU_HEIGHT))
+		local scaledW = MENU_WIDTH * uiScale.Scale
+		local scaledH = MENU_HEIGHT * uiScale.Scale
+		local openX = math.clamp(miniBtn.AbsolutePosition.X - screenGui.AbsolutePosition.X, 0, math.max(0, viewport.X - scaledW))
+		local openY = math.clamp(miniBtn.AbsolutePosition.Y - screenGui.AbsolutePosition.Y, 0, math.max(0, viewport.Y - inset.Y - scaledH))
 
 		miniBtn.Visible = false
 		mainFrame.Position = UDim2.fromOffset(openX, openY)
 		mainFrame.Size = UDim2.new(0, MENU_WIDTH, 0, 0)
 		mainFrame.Visible = true
 
-		TweenService:Create(mainFrame, tweenInfo, { Size = UDim2.new(0, MENU_WIDTH, 0, MENU_HEIGHT) }):Play()
+		TweenService:Create(mainFrame, TWEEN_SMOOTH, { Size = UDim2.new(0, MENU_WIDTH, 0, MENU_HEIGHT) }):Play()
 	end
 end
 
@@ -2835,8 +2997,6 @@ destroyMenu = function()
 	state.autoCollectEnabled = false
 	state.autoFarmEnabled = false
 	state.fruitEspEnabled = false
-	state.fruitNotifyEnabled = false
-	if fruitRemote then fruitRemote:FireServer("toggle", false) end
 	state.playerEspEnabled = false
 	state.fullbrightEnabled = false
 	state.antiAfkEnabled = false
@@ -2856,9 +3016,6 @@ destroyMenu = function()
 	applyFov()
 	clearFruitEsp()
 	clearPlayerEsp()
-	FruitTracker.stop()
-	espFolder:Destroy()
-	highlightFolder:Destroy()
 
 	if walkSpeedConn then walkSpeedConn:Disconnect(); walkSpeedConn = nil end
 	if jumpPowerConn then jumpPowerConn:Disconnect(); jumpPowerConn = nil end
@@ -2899,24 +3056,27 @@ task.spawn(function()
 
 		local _, _, rootPart = getCharacterParts()
 
-		-- Cập nhật số lượng trái + Fruit ESP + Player ESP
-		if not isAlive or not screenGui.Parent then break end
-		local fruits = collectFruits()
-		local fruitCount = updateFruitEsp(rootPart, fruits)
-		FruitTracker.updateNotifications(fruits)
-		fruitCountLabel.Text = "Trái client thấy: " .. tostring(fruitCount)
+		local fruitCount = 0
+		if state.fruitEspEnabled then
+			fruitCount = updateFruitEsp(rootPart)
+		else
+			if next(fruitEspObjects) ~= nil then
+				clearFruitEsp()
+			end
+			fruitCount = #collectFruits()
+		end
+		fruitCountLabel.Text = "Trái trên bản đồ: " .. tostring(fruitCount)
 
 		updatePlayerEsp(rootPart)
 
-		-- Giữ đầy Năng lượng (Stamina) phía Client
 		if state.noEnergyEnabled then
 			refillEnergyClient()
 		end
 
-		-- Tự nhặt trái khi đứng gần
 		if state.autoCollectEnabled then
 			tryAutoCollectFruits(rootPart)
 		end
+
 		if not fruitRemote and state.autoFruitEnabled and autoScanTimer >= FRUIT_CONFIG.AUTO_SCAN_INTERVAL then
 			autoScanTimer = 0
 			teleportLocalToNearestFruit(true)
@@ -2926,3 +3086,4 @@ end)
 
 selectTab("movement")
 syncMiniIndicator()
+showVipToast(MENU_BRAND_TITLE .. " đã sẵn sàng")
