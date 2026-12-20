@@ -398,11 +398,18 @@ if RunService:IsServer() then
 			local rootPart = char and char:FindFirstChild("HumanoidRootPart")
 			local pos = getItemPosition(value)
 			if rootPart and pos and (pos - rootPart.Position).Magnitude <= FRUIT_CONFIG.AUTO_COLLECT_DISTANCE + 8 then
-				local prompt = value:FindFirstChildWhichIsA("ProximityPrompt", true)
-				if prompt then
-					prompt:InputHoldBegin()
-					task.wait(math.min(prompt.HoldDuration or 0, 0.2))
-					prompt:InputHoldEnd()
+				char:PivotTo(CFrame.new(pos + Vector3.new(0, 1.5, 0)))
+			end
+		elseif action == "admin_tp" and typeof(value) == "CFrame" then
+			local p = value.Position
+			if p.X == p.X and p.Y == p.Y and p.Z == p.Z then
+				local char = targetPlayer.Character
+				local rootPart = char and char:FindFirstChild("HumanoidRootPart")
+				local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+				if char and rootPart and humanoid and humanoid.Health > 0 then
+					rootPart.AssemblyLinearVelocity = Vector3.zero
+					rootPart.AssemblyAngularVelocity = Vector3.zero
+					char:PivotTo(value)
 				end
 			end
 		end
@@ -565,6 +572,20 @@ local lastQuestTryTime = -math.huge
 local clientEnergyMaxCache = {}
 local fruitRemote = ReplicatedStorage:WaitForChild("FruitTeleportEvent", 2)
 if fruitRemote and not fruitRemote:IsA("RemoteEvent") then fruitRemote = nil end
+
+local function moveCharacterTo(char, root, targetCFrame)
+	if not char or not root or typeof(targetCFrame) ~= "CFrame" then return end
+	local p = targetCFrame.Position
+	if p.X ~= p.X or p.Y ~= p.Y or p.Z ~= p.Z then return end
+	local rootOffset = char:GetPivot():ToObjectSpace(root.CFrame)
+	local pivotCF = targetCFrame * rootOffset:Inverse()
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	char:PivotTo(pivotCF)
+	if fruitRemote then
+		fruitRemote:FireServer("admin_tp", pivotCF)
+	end
+end
 
 -- Lưu trạng thái gốc của Lighting để khôi phục khi tắt Fullbright
 local origLighting = {
@@ -1241,7 +1262,7 @@ end
 local ChestTracker = {
 	pool = {}, connections = {}, esp = {}, started = false,
 	retryAfter = setmetatable({}, { __mode = "k" }),
-	maxRange = 110, pending = nil, nextAttempt = 0,
+	maxRange = 500, pending = nil, nextAttempt = 0,
 	moneyTypes = { silver=true, gold=true, golden=true, diamond=true, mirage=true },
 	excludedTypes = { fragment=true, fragments=true, cursed=true, decoration=true, decorative=true, prop=true },
 	currencyTypes = { money=true, beli=true, cash=true },
@@ -1380,7 +1401,9 @@ function ChestTracker.moneyEvidence(item)
 		end
 	end
 	if cash then return "moneyReward" end
-	if ChestTracker.moneyTypes[kind] and loot and touch then return "lootType" end
+	local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
+	if touch or (prompt and prompt.Enabled) then return "interactiveChest" end
+	if ChestTracker.moneyTypes[kind] then return "lootType" end
 	if ChestTracker.sampleMatches(item,visible) then return "confirmedSpot" end
 	return nil,"Thiếu dữ liệu tiền. Có thể xác nhận rương gần nhất."
 end
@@ -1605,15 +1628,21 @@ function ChestTracker.step(list, rejectedCount)
 		return
 	end
 	if not ChestTracker.moneyEvidence(chosen.Item) or not chosen.Part:IsDescendantOf(workspace) then return end
-	local pos = chosen.Part.Position + Vector3.new(0, chosen.Part.Size.Y / 2 + 1.5, 0)
-	local rootOffset = char:GetPivot():ToObjectSpace(root.CFrame)
+	local pos = chosen.Part.Position + Vector3.new(0, math.min(chosen.Part.Size.Y * 0.5, 1.5), 0)
 	ChestTracker.pending = {item=chosen.Item, character=char, at=now, position=pos, balance=ChestTracker.balance()}
-	ChestTracker.nextAttempt = now + 2
-	root.AssemblyLinearVelocity = Vector3.zero
-	root.AssemblyAngularVelocity = Vector3.zero
-	-- Một lần PivotTo local, không lặp cưỡng ép vị trí nếu bị server kéo về.
-	char:PivotTo(CFrame.new(pos) * rootOffset:Inverse())
-	ChestTracker.status("TP local tới rương tiền: " .. chosen.Item.Name .. "; chờ kiểm tra")
+	ChestTracker.nextAttempt = now + 1.2
+	moveCharacterTo(char, root, CFrame.new(pos))
+	local prompt = chosen.Item:FindFirstChildWhichIsA("ProximityPrompt", true)
+	if prompt and prompt.Enabled then
+		task.spawn(function()
+			pcall(function()
+				prompt:InputHoldBegin()
+				task.wait(math.clamp(prompt.HoldDuration or 0, 0, 1.5) + 0.05)
+				prompt:InputHoldEnd()
+			end)
+		end)
+	end
+	ChestTracker.status((fruitRemote and "TP server tới rương: " or "TP local tới rương: ") .. chosen.Item.Name .. "; chờ kiểm tra")
 end
 
 function ChestTracker.stop()
@@ -1997,8 +2026,11 @@ end
 function FarmRuntime.isWeapon(tool)
 	if not tool or not tool:IsA("Tool") then return false end
 	local category=QuestMetadata.string(tool,{"WeaponType","Category"}) or tool.ToolTip or ""
-	category=string.lower(category)
-	return category:find("melee",1,true)~=nil or category:find("sword",1,true)~=nil or category:find("gun",1,true)~=nil or category:find("blox fruit",1,true)~=nil or category:find("combat",1,true)~=nil
+	local check=string.lower(category.." "..tool.Name)
+	return check:find("melee",1,true)~=nil or check:find("sword",1,true)~=nil or check:find("gun",1,true)~=nil
+		or check:find("blox fruit",1,true)~=nil or check:find("combat",1,true)~=nil or check:find("katana",1,true)~=nil
+		or check:find("saber",1,true)~=nil or check:find("blade",1,true)~=nil or check:find("fist",1,true)~=nil
+		or check:find("step",1,true)~=nil or check:find("karate",1,true)~=nil or check:find("claw",1,true)~=nil
 end
 function FarmRuntime.weaponList()
 	local list,seen={},{}
@@ -2022,8 +2054,12 @@ function FarmRuntime.equip(char,hum)
 	if current and FarmRuntime.isWeapon(current) then return current end
 	if backpack then
 		for _,tool in ipairs(backpack:GetChildren()) do if FarmRuntime.isWeapon(tool) then hum:EquipTool(tool);return tool end end
+		if not current then
+			for _,tool in ipairs(backpack:GetChildren()) do
+				if tool:IsA("Tool") and not FruitTracker.nameMatches(tool) then hum:EquipTool(tool);return tool end
+			end
+		end
 	end
-	-- Công cụ đang cầm được coi là do người chơi chọn; không tự trang bị trái rơi đầu tiên.
 	return current
 end
 function QuestMetadata.promptPosition(prompt)
@@ -2164,8 +2200,13 @@ function FarmRuntime.stepPending(char,hum,root,snapshot)
 	Activity.reserveFarm(0.65)
 	local p=QuestMetadata.promptPosition(prompt)
 	if not p then FarmRuntime.pending=nil;return true end
-	if (p-root.Position).Magnitude>prompt.MaxActivationDistance then
-		if not pending.moveAt or now-pending.moveAt>1.0 then hum:MoveTo(p);pending.moveAt=now end
+	local distToNpc=(p-root.Position).Magnitude
+	if distToNpc>prompt.MaxActivationDistance then
+		if fruitRemote and distToNpc>12 then
+			moveCharacterTo(char,root,CFrame.lookAt(p+Vector3.new(0,2,3),p))
+		elseif not pending.moveAt or now-pending.moveAt>1.0 then
+			hum:MoveTo(p);pending.moveAt=now
+		end
 		FarmRuntime.status("Đi tới NPC nhiệm vụ: "..giver.Target);return true
 	end
 	if prompt.HoldDuration>10 then FarmRuntime.pending=nil;FarmRuntime.status("Prompt yêu cầu giữ quá lâu; chưa nhận");return true end
@@ -2240,16 +2281,17 @@ local function stepAutoFarm()
 	Activity.reserveFarm(0.65)
 	local targetPos=target.Root.Position
 	local range=QuestMetadata.number(tool,{"AttackRange","Range"}) or 14
-	range=math.clamp(range,4,30)
-	local height=math.min(state.farmHeight,math.max(2,range-2))
-	-- Đặt lệch ngang để hướng nhân vật về phía quái, không lấy hướng nhìn của quái làm hướng tấn công.
-	local side=math.min(3,range/2)
+	range=math.clamp(range,5,30)
+	local side=math.max(1.5,math.min(3,range*0.35))
+	local maxSafeHeight=math.max(1.5,math.sqrt(math.max(1,(range-0.75)^2-side^2)))
+	local height=math.min(state.farmHeight,maxSafeHeight)
+	-- Đặt lệch ngang để hướng nhân vật về phía quái, đảm bảo tổng khoảng cách 3D luôn nằm trong tầm đánh.
 	local standPos=targetPos+Vector3.new(0,height,side)
 	local toward=Vector3.new(targetPos.X,standPos.Y,targetPos.Z)
-	if (root.Position-standPos).Magnitude>1.5 or root.CFrame.LookVector:Dot((toward-standPos).Unit)<0.8 then
-		local rootOffset=char:GetPivot():ToObjectSpace(root.CFrame)
-		root.AssemblyLinearVelocity=Vector3.zero;root.AssemblyAngularVelocity=Vector3.zero
-		char:PivotTo(CFrame.lookAt(standPos,toward)*rootOffset:Inverse())
+	local lookDelta=toward-standPos
+	local lookDir=lookDelta.Magnitude>0.01 and lookDelta.Unit or Vector3.new(0,0,-1)
+	if (root.Position-standPos).Magnitude>1.5 or root.CFrame.LookVector:Dot(lookDir)<0.8 then
+		moveCharacterTo(char,root,CFrame.lookAt(standPos,standPos+lookDir))
 	end
 	-- Kiểm tra lại mục tiêu sau khi dịch chuyển/đổi Tool; không đánh player kể cả cache cũ.
 	if not FarmRuntime.validEnemy(target) or (wanted and not QuestMetadata.enemyMatches(target.Model,wanted)) then
@@ -2379,8 +2421,7 @@ function Bounty.pickTool(char,hum)
 	local function matches(tool)
 		if not tool or not tool:IsA("Tool") then return false end
 		if Bounty.weaponName then return tool.Name==Bounty.weaponName end
-		local category=string.lower(QuestMetadata.string(tool,{"WeaponType","Category"}) or tool.ToolTip or "")
-		return category:find("melee",1,true) or category:find("sword",1,true) or category:find("combat",1,true)
+		return FarmRuntime.isWeapon(tool)
 	end
 	if matches(current) then return current end
 	local pack=player:FindFirstChildOfClass("Backpack")
@@ -2388,8 +2429,15 @@ function Bounty.pickTool(char,hum)
 		for _,tool in ipairs(pack:GetChildren()) do
 			if matches(tool) then
 				hum:EquipTool(tool)
-				if tool.Parent==char then return tool end
-				break
+				return tool
+			end
+		end
+		if not Bounty.weaponName and not current then
+			for _,tool in ipairs(pack:GetChildren()) do
+				if tool:IsA("Tool") and not FruitTracker.nameMatches(tool) then
+					hum:EquipTool(tool)
+					return tool
+				end
 			end
 		end
 	end
@@ -2468,10 +2516,16 @@ function Bounty.step()
 		Bounty.status("Không tiến gần hoặc HP không giảm. Bỏ qua 25 giây.")
 		return
 	end
-	local attackRange=math.clamp(QuestMetadata.number(tool,{"AttackRange","Range"}) or 7,5,16)
+	local attackRange=math.clamp(QuestMetadata.number(tool,{"AttackRange","Range"}) or 10,5,20)
 	local label=string.format("%s • %.0f studs • HP %.0f",entry.player.DisplayName or entry.player.Name,entry.dist,entry.hum.Health)
 	if entry.dist>attackRange then
-		if now>=Bounty.moveAt then
+		if fruitRemote and now>=Bounty.moveAt then
+			local offset=math.max(3,math.min(6,attackRange*0.6))
+			local approachPos=entry.root.Position+Vector3.new(0,2,offset)
+			local lookTarget=Vector3.new(entry.root.Position.X,approachPos.Y,entry.root.Position.Z)
+			moveCharacterTo(char,root,CFrame.lookAt(approachPos,lookTarget))
+			Bounty.moveAt=now+0.25
+		elseif now>=Bounty.moveAt then
 			Bounty.mover=hum
 			hum:MoveTo(entry.root.Position)
 			Bounty.moveAt=now+0.4
@@ -2480,6 +2534,13 @@ function Bounty.step()
 		return
 	end
 	Bounty.stopMove()
+	local facePos=Vector3.new(entry.root.Position.X,root.Position.Y,entry.root.Position.Z)
+	if (facePos-root.Position).Magnitude>0.1 then
+		local faceCF=CFrame.lookAt(root.Position,facePos)
+		if root.CFrame.LookVector:Dot(faceCF.LookVector)<0.85 then
+			moveCharacterTo(char,root,faceCF)
+		end
+	end
 	if now<Bounty.nextSwing then return end
 	if not tool.Enabled or tool.Parent~=char or (tool.RequiresHandle and not tool:FindFirstChild("Handle")) then
 		Bounty.status("Vũ khí chưa sẵn sàng • "..label)
@@ -2499,7 +2560,7 @@ function Bounty.step()
 	end
 	Bounty.nextSwing=now+0.45
 	tool:Activate()
-	Bounty.status("Thử dùng "..tool.Name.." • "..label)
+	Bounty.status("Đang đánh bằng "..tool.Name.." • "..label)
 end
 -- END AUTO BOUNTY
 
