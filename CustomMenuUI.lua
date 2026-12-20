@@ -1,4 +1,4 @@
--- CustomMenuUI V4 - Auto Bounty / Farm / Chest
+-- CustomMenuUI V5 (Full Stable) - Auto Farm / Bring Mobs / Finisher / Auto Chest / Auto Bounty / Admin Utility
 -- LocalScript: chi quan sat cac doi tuong da duoc replicate den client.
 -- Chuc nang server khong the duoc bao dam khi game khong cai ServerScript tuong ung.
 -- Cách dùng:
@@ -66,6 +66,9 @@ local FARM_CONFIG = {
 	BRING_MOBS_RADIUS = 180,
 	BRING_MOBS_MAX = 8,
 	BRING_MOBS_COOLDOWN = 0.25,
+
+	-- Ngưỡng % máu quái để tự chuyển từ Melee sang Súng / Trái Blox kết liễu (0.25 = 25% HP)
+	FINISH_HP_RATIO = 0.25,
 
 	-- Tên các thư mục chứa NPC giao nhiệm vụ trong Workspace
 	QUEST_FOLDERS = { "QuestNPCs", "Quests", "QuestGivers" },
@@ -291,6 +294,7 @@ if RunService:IsServer() then
 
 	local autoEnabled = {}
 	local noEnergyPlayers = {}
+	local godModePlayers = {}
 	local energyMaxCache = {}
 	local lastTeleportTime = {}
 
@@ -432,14 +436,24 @@ if RunService:IsServer() then
 						local mRoot = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
 						if hum and hum.Health > 0 and mRoot and mRoot:IsA("BasePart")
 							and (mRoot.Position - targetPos).Magnitude <= 250 then
-							mRoot.CanCollide = false
-							mRoot.AssemblyLinearVelocity = Vector3.zero
-							mRoot.AssemblyAngularVelocity = Vector3.zero
-							model:PivotTo(CFrame.new(targetPos))
+							pcall(function()
+								mRoot.CanCollide = false
+								mRoot.AssemblyLinearVelocity = Vector3.zero
+								mRoot.AssemblyAngularVelocity = Vector3.zero
+								model:PivotTo(CFrame.new(targetPos))
+							end)
 							moved += 1
 						end
 					end
 				end
+			end
+		elseif action == "admin_godmode" then
+			local isOn = (value == true)
+			godModePlayers[targetPlayer] = isOn
+			if isOn then
+				local char = targetPlayer.Character
+				local hum = char and char:FindFirstChildOfClass("Humanoid")
+				if hum and hum.Health > 0 then hum.Health = hum.MaxHealth end
 			end
 		end
 	end)
@@ -463,12 +477,22 @@ if RunService:IsServer() then
 					refillPlayerEnergyServer(targetPlayer)
 				end
 			end
+			for targetPlayer, isOn in pairs(godModePlayers) do
+				if isOn and targetPlayer.Parent == Players then
+					local char = targetPlayer.Character
+					local hum = char and char:FindFirstChildOfClass("Humanoid")
+					if hum and hum.Health > 0 and hum.Health < hum.MaxHealth then
+						hum.Health = hum.MaxHealth
+					end
+				end
+			end
 		end
 	end)
 
 	Players.PlayerRemoving:Connect(function(targetPlayer)
 		autoEnabled[targetPlayer] = nil
 		noEnergyPlayers[targetPlayer] = nil
+		godModePlayers[targetPlayer] = nil
 		lastTeleportTime[targetPlayer] = nil
 	end)
 
@@ -561,10 +585,14 @@ local state = {
 	autoFarmEnabled = false,
 	autoQuestEnabled = true,
 	autoEquipEnabled = true,
+	bringMobsEnabled = true,
+	farmFinishModeEnabled = true,
+	finishHpPercent = 25,
 	farmWeaponName = nil,
 	farmHeight = DEFAULT_FARM_HEIGHT,
 
 	-- Tiện ích
+	godModeEnabled = false,
 	playerEspEnabled = false,
 	fullbrightEnabled = false,
 	antiAfkEnabled = false,
@@ -1293,7 +1321,13 @@ local ChestTracker = {
 	retryAfter = setmetatable({}, { __mode = "k" }),
 	maxRange = 0, unlimitedRange = true, pending = nil, nextAttempt = 0,
 	moneyTypes = { silver=true, gold=true, golden=true, diamond=true, mirage=true },
-	excludedTypes = { fragment=true, fragments=true, cursed=true, decoration=true, decorative=true, prop=true },
+	excludedTypes = {
+		fragment=true, fragments=true, cursed=true,
+		decoration=true, decorations=true, decorative=true, decor=true,
+		prop=true, props=true, furniture=true, scenery=true, statue=true,
+		display=true, fake=true, dummy=true, visual=true, static=true,
+		environment=true, interior=true, shipdecor=true,
+	},
 	currencyTypes = { money=true, beli=true, cash=true },
 	tags = {"Chest", "TreasureChest", "LootChest", "MoneyChest", "BeliChest", "CashChest"},
 }
@@ -1393,8 +1427,12 @@ function ChestTracker.veto(node)
 	if ChestTracker.value(node,"Collected")==true or ChestTracker.value(node,"IsCollected")==true
 		or ChestTracker.value(node,"Available")==false or ChestTracker.value(node,"IsDecoration")==true
 		or ChestTracker.value(node,"Decorative")==true then return "Trang trí, đã nhặt hoặc chưa sẵn sàng" end
+	local norm=ChestTracker.normalize(node.Name)
 	local kind=ChestTracker.kind(node)
-	if ChestTracker.excludedTypes[kind] or ChestTracker.excludedTypes[ChestTracker.normalize(node.Name)] then return "Loại bị loại: "..kind end
+	if ChestTracker.excludedTypes[kind] or ChestTracker.excludedTypes[norm] then return "Loại trang trí/bị loại: "..(kind~="" and kind or node.Name) end
+	for _,bad in ipairs({"decor","prop","furniture","scenery","statue","display","fake","dummy","visual"}) do
+		if string.find(norm, bad, 1, true) then return "Rương trang trí ("..node.Name..")" end
+	end
 	return nil
 end
 function ChestTracker.moneyEvidence(item)
@@ -1402,9 +1440,9 @@ function ChestTracker.moneyEvidence(item)
 	if FruitTracker.inCharacterOrStorage(item) then return nil,"Trong nhân vật/NPC" end
 	local current=item
 	while current and current~=workspace do
+		local veto=ChestTracker.veto(current)
+		if veto then return nil,veto end
 		if current==item or ChestTracker.potential(current) then
-			local veto=ChestTracker.veto(current)
-			if veto then return nil,veto end
 			local value,why=ChestTracker.readReward(current)
 			if value==false then return nil,why end
 		end
@@ -1431,10 +1469,12 @@ function ChestTracker.moneyEvidence(item)
 	end
 	if cash then return "moneyReward" end
 	local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
-	if touch or (prompt and prompt.Enabled) then return "interactiveChest" end
-	if ChestTracker.moneyTypes[kind] then return "lootType" end
+	local click = item:FindFirstChildWhichIsA("ClickDetector", true)
+	if touch then return "touchChest" end
+	if prompt and prompt.Enabled then return "promptChest" end
+	if click then return "clickChest" end
 	if ChestTracker.sampleMatches(item,visible) then return "confirmedSpot" end
-	return "chestModel"
+	return nil,"Bỏ qua rương trang trí (không có điểm chạm/prompt/metadata thưởng)"
 end
 function ChestTracker.canonical(item)
 	local root=nil
@@ -1617,6 +1657,7 @@ function ChestTracker.step(list, rejectedCount)
 	end
 	local char, hum, root = getCharacterParts()
 	if not char or not hum or not root or hum.Health <= 0 then ChestTracker.cancelPending(); return end
+	if hum.Sit then hum.Sit = false end
 	local now = os.clock()
 	local pending = ChestTracker.pending
 	if pending then
@@ -2067,7 +2108,7 @@ function FarmRuntime.collectEnemies()
 	FarmRuntime.enemies=list;return list
 end
 function FarmRuntime.bringMobs(target, wanted, now)
-	if not FARM_CONFIG.BRING_MOBS_ENABLED or not target or not target.Root then return end
+	if not FARM_CONFIG.BRING_MOBS_ENABLED or not state.bringMobsEnabled or not target or not target.Root then return end
 	if now - FarmRuntime.lastBring < FARM_CONFIG.BRING_MOBS_COOLDOWN then return end
 	FarmRuntime.lastBring = now
 	local anchorPos = target.Root.Position
@@ -2080,10 +2121,12 @@ function FarmRuntime.bringMobs(target, wanted, now)
 			if sameGroup and (enemy.Root.Position - anchorPos).Magnitude <= FARM_CONFIG.BRING_MOBS_RADIUS then
 				table.insert(models, enemy.Model)
 				if not fruitRemote then
-					enemy.Root.CanCollide = false
-					enemy.Root.AssemblyLinearVelocity = Vector3.zero
-					enemy.Root.AssemblyAngularVelocity = Vector3.zero
-					enemy.Model:PivotTo(CFrame.new(anchorPos))
+					pcall(function()
+						enemy.Root.CanCollide = false
+						enemy.Root.AssemblyLinearVelocity = Vector3.zero
+						enemy.Root.AssemblyAngularVelocity = Vector3.zero
+						enemy.Model:PivotTo(CFrame.new(anchorPos))
+					end)
 				end
 			end
 		end
@@ -2105,14 +2148,42 @@ function FarmRuntime.pickEnemy(root,wanted)
 	FarmRuntime.target=best;FarmRuntime.lastHp=best and best.Humanoid.Health or nil;FarmRuntime.lastActivate=nil;FarmRuntime.progressAt=os.clock()
 	return best
 end
-function FarmRuntime.isWeapon(tool)
-	if not tool or not tool:IsA("Tool") then return false end
+function FarmRuntime.weaponKind(tool)
+	if not tool or not tool:IsA("Tool") then return "other" end
 	local category=QuestMetadata.string(tool,{"WeaponType","Category"}) or tool.ToolTip or ""
 	local check=string.lower(category.." "..tool.Name)
-	return check:find("melee",1,true)~=nil or check:find("sword",1,true)~=nil or check:find("gun",1,true)~=nil
-		or check:find("blox fruit",1,true)~=nil or check:find("combat",1,true)~=nil or check:find("katana",1,true)~=nil
-		or check:find("saber",1,true)~=nil or check:find("blade",1,true)~=nil or check:find("fist",1,true)~=nil
-		or check:find("step",1,true)~=nil or check:find("karate",1,true)~=nil or check:find("claw",1,true)~=nil
+	if check:find("gun",1,true) or check:find("rifle",1,true) or check:find("pistol",1,true) or check:find("flintlock",1,true)
+		or check:find("slingshot",1,true) or check:find("musket",1,true) or check:find("cannon",1,true) or check:find("bazooka",1,true)
+		or check:find("kabucha",1,true) or check:find("acidum",1,true) or check:find("guitar",1,true) or check:find("bow",1,true) then
+		return "gun"
+	end
+	if check:find("blox fruit",1,true) or check:find("devil fruit",1,true) or (check:find("fruit",1,true) and not check:find("sword",1,true))
+		or check:find("dough",1,true) or check:find("buddha",1,true) or check:find("light",1,true) or check:find("ice",1,true)
+		or check:find("magma",1,true) or check:find("flame",1,true) or check:find("quake",1,true) or check:find("rumble",1,true)
+		or check:find("venom",1,true) or check:find("dragon",1,true) or check:find("leopard",1,true) or check:find("kitsune",1,true)
+		or check:find("mammoth",1,true) or check:find("portal",1,true) or check:find("phoenix",1,true) or check:find("blizzard",1,true)
+		or check:find("shadow",1,true) or check:find("control",1,true) or check:find("spirit",1,true) or check:find("t-rex",1,true)
+		or check:find("trex",1,true) or check:find("yeti",1,true) or check:find("gas",1,true) then
+		if not check:find("talon",1,true) and not check:find("breath",1,true) and not check:find("trident",1,true) then
+			return "fruit"
+		end
+	end
+	if check:find("melee",1,true) or check:find("combat",1,true) or check:find("fist",1,true) or check:find("step",1,true)
+		or check:find("karate",1,true) or check:find("claw",1,true) or check:find("kung fu",1,true) or check:find("electric",1,true)
+		or check:find("superhuman",1,true) or check:find("godhuman",1,true) or check:find("sanguine",1,true)
+		or check:find("talon",1,true) or check:find("breath",1,true) then
+		return "melee"
+	end
+	if check:find("sword",1,true) or check:find("katana",1,true) or check:find("saber",1,true) or check:find("blade",1,true)
+		or check:find("cutlass",1,true) or check:find("bisento",1,true) or check:find("pole",1,true) or check:find("trident",1,true)
+		or check:find("scythe",1,true) or check:find("yama",1,true) or check:find("tushita",1,true) or check:find("yoru",1,true)
+		or check:find("rengoku",1,true) or check:find("pipe",1,true) or check:find("anchor",1,true) then
+		return "sword"
+	end
+	return "other"
+end
+function FarmRuntime.isWeapon(tool)
+	return FarmRuntime.weaponKind(tool)~="other"
 end
 function FarmRuntime.weaponList()
 	local list,seen={},{}
@@ -2123,26 +2194,75 @@ function FarmRuntime.weaponList()
 	end
 	table.sort(list);return list
 end
-function FarmRuntime.equip(char,hum)
-	local current=char:FindFirstChildOfClass("Tool")
-	if not state.autoEquipEnabled then return current end
-	local backpack=player:FindFirstChildOfClass("Backpack")
-	if state.farmWeaponName then
-		if current and current.Name==state.farmWeaponName then return current end
-		local exact=backpack and backpack:FindFirstChild(state.farmWeaponName)
-		if exact and exact:IsA("Tool") then hum:EquipTool(exact);return exact end
-		return nil
-	end
-	if current and FarmRuntime.isWeapon(current) then return current end
+function FarmRuntime.findToolByName(char,backpack,name)
+	if not name then return nil end
+	local current=char and char:FindFirstChildOfClass("Tool")
+	if current and current.Name==name then return current end
+	local exact=backpack and backpack:FindFirstChild(name)
+	if exact and exact:IsA("Tool") then return exact end
+	return nil
+end
+function FarmRuntime.findMelee(char,backpack)
+	local current=char and char:FindFirstChildOfClass("Tool")
+	if current and FarmRuntime.weaponKind(current)=="melee" then return current end
+	local fallbackSword=current and FarmRuntime.weaponKind(current)=="sword" and current or nil
 	if backpack then
-		for _,tool in ipairs(backpack:GetChildren()) do if FarmRuntime.isWeapon(tool) then hum:EquipTool(tool);return tool end end
-		if not current then
-			for _,tool in ipairs(backpack:GetChildren()) do
-				if tool:IsA("Tool") and not FruitTracker.nameMatches(tool) then hum:EquipTool(tool);return tool end
+		for _,tool in ipairs(backpack:GetChildren()) do
+			if tool:IsA("Tool") then
+				local k=FarmRuntime.weaponKind(tool)
+				if k=="melee" then return tool end
+				if not fallbackSword and k=="sword" then fallbackSword=tool end
 			end
 		end
 	end
-	return current
+	return fallbackSword
+end
+function FarmRuntime.equip(char,hum,target)
+	local current=char:FindFirstChildOfClass("Tool")
+	if not state.autoEquipEnabled then return current,"Thủ công" end
+	local backpack=player:FindFirstChildOfClass("Backpack")
+	local primary=nil
+	if state.farmWeaponName then
+		primary=FarmRuntime.findToolByName(char,backpack,state.farmWeaponName)
+		if not primary then return nil,"Không thấy vũ khí: "..state.farmWeaponName end
+	else
+		if current and FarmRuntime.isWeapon(current) then
+			primary=current
+		elseif backpack then
+			for _,tool in ipairs(backpack:GetChildren()) do
+				if FarmRuntime.isWeapon(tool) then primary=tool;break end
+			end
+			if not primary then
+				for _,tool in ipairs(backpack:GetChildren()) do
+					if tool:IsA("Tool") and not FruitTracker.nameMatches(tool) then primary=tool;break end
+				end
+			end
+		end
+		primary=primary or current
+	end
+	if not primary then return nil,"Chưa có vũ khí" end
+	local chosen=primary
+	local modeLabel="Đánh"
+	local pKind=FarmRuntime.weaponKind(primary)
+	if state.farmFinishModeEnabled and (pKind=="gun" or pKind=="fruit") and target and target.Humanoid then
+		local maxHp=math.max(target.Humanoid.MaxHealth or 1, 1)
+		local hpRatio=target.Humanoid.Health/maxHp
+		local finishRatio=math.clamp((state.finishHpPercent or 25)/100, 0.05, 0.8)
+		if hpRatio>finishRatio then
+			local melee=FarmRuntime.findMelee(char,backpack)
+			if melee then
+				chosen=melee
+				modeLabel=string.format("Melee cấu máu (%.0f%%)", hpRatio*100)
+			end
+		else
+			chosen=primary
+			modeLabel=string.format("Kết liễu %s (%.0f%%)", primary.Name, hpRatio*100)
+		end
+	end
+	if chosen.Parent~=char then
+		hum:EquipTool(chosen)
+	end
+	return chosen,modeLabel
 end
 function QuestMetadata.promptPosition(prompt)
 	local parent=prompt.Parent
@@ -2341,6 +2461,7 @@ local function stepAutoFarm()
 	if not isAlive or not state.autoFarmEnabled then return end
 	local char,hum,root=getCharacterParts()
 	if not char or not hum or not root or hum.Health<=0 then FarmRuntime.reset();FarmRuntime.status("Chờ nhân vật...");return end
+	if hum.Sit then hum.Sit=false end
 	if Activity.bountyBusy then FarmRuntime.status("Chờ Auto Bounty");return end
 	if ChestTracker.pending then FarmRuntime.status("Đang kiểm tra kết quả nhặt rương");return end
 	if state.flyEnabled or Activity.fruitBusy() then FarmRuntime.status("Auto Farm đang chờ Fly hoặc TP trái kết thúc");return end
@@ -2348,22 +2469,30 @@ local function stepAutoFarm()
 	local route=QuestMetadata.recommend(sea,level)
 	if uiRefs.farmQuestLabel then uiRefs.farmQuestLabel.Text=FarmRuntime.routeText(sea,level,route) end
 	local wanted=nil
+	local hasStrictQuest=false
 	if state.autoQuestEnabled then
 		local snapshot=QuestMetadata.snapshot()
 		if FarmRuntime.stepPending(char,hum,root,snapshot) then return end
 		if snapshot.ambiguous then FarmRuntime.target=nil;FarmRuntime.status("Có nhiều mục tiêu nhiệm vụ. Chờ một mục tiêu rõ ràng.");return end
-		if snapshot.complete then FarmRuntime.target=nil;FarmRuntime.blockedQuest=nil;FarmRuntime.status("Nhiệm vụ đã đủ tiến độ; chờ UI hoàn tất");return end
+		if snapshot.complete then
+			FarmRuntime.target=nil;FarmRuntime.blockedQuest=nil;FarmRuntime.questKey=nil
+			lastQuestTryTime=-math.huge
+			FarmRuntime.status("Xong nhiệm vụ; đang nhận nhiệm vụ tiếp theo...")
+			return
+		end
 		if not snapshot.active or not snapshot.target then
 			if not snapshot.active then
 				FarmRuntime.blockedQuest=nil
+				FarmRuntime.questKey=nil
 				if FarmRuntime.requestQuest(char,hum,root,level,sea,route) then
 					FarmRuntime.target=nil
+					FarmRuntime.status("Đang đi nhận nhiệm vụ phù hợp...")
 					return
 				end
 			end
-			-- Nếu chưa có prompt NPC nhiệm vụ trên map, vẫn tiếp tục đánh quái phù hợp thay vì đứng yên
 			if #route>0 then wanted=route[1].enemy end
 		else
+			hasStrictQuest=true
 			wanted=snapshot.target
 			local key=QuestMetadata.normalizeName(wanted)
 			if FarmRuntime.blockedQuest==key then FarmRuntime.status("Quest do NPC trả không đúng đề xuất; kiểm tra quest thủ công");return end
@@ -2374,11 +2503,15 @@ local function stepAutoFarm()
 			end
 		end
 	end
-	local target=FarmRuntime.pickEnemy(root,wanted) or (wanted and FarmRuntime.pickEnemy(root,nil) or nil)
-	if not target then FarmRuntime.status(wanted and ("Không thấy quái đúng quest: "..wanted) or "Không thấy quái");return end
+	-- Khi đang có nhiệm vụ, CHỈ đánh đúng quái của nhiệm vụ (không đánh nhầm quái khác).
+	local target=FarmRuntime.pickEnemy(root,wanted)
+	if not target and not hasStrictQuest and wanted then
+		target=FarmRuntime.pickEnemy(root,nil)
+	end
+	if not target then FarmRuntime.status(wanted and ("Đang chờ quái đúng nhiệm vụ: "..wanted) or "Không thấy quái");return end
 	if not FarmRuntime.validEnemy(target) then FarmRuntime.target=nil;FarmRuntime.status("Mục tiêu không phải quái xác nhận");return end
-	local tool=FarmRuntime.equip(char,hum)
-	if not tool then FarmRuntime.status("Chọn vũ khí trong mục Auto Farm; chưa có Tool phù hợp");return end
+	local tool,modeLabel=FarmRuntime.equip(char,hum,target)
+	if not tool then FarmRuntime.status(modeLabel or "Chọn vũ khí trong mục Auto Farm; chưa có Tool phù hợp");return end
 	local now=os.clock()
 	if FarmRuntime.lastHp and target.Humanoid.Health<FarmRuntime.lastHp then FarmRuntime.progressAt=now end
 	FarmRuntime.lastHp=target.Humanoid.Health
@@ -2414,7 +2547,7 @@ local function stepAutoFarm()
 		local ok=pcall(function() tool:Activate() end)
 		FarmRuntime.lastActivate=ok and "Đã gọi Activate" or "Activate lỗi"
 	end
-	FarmRuntime.status(string.format("%s | %s | HP %.0f/%.0f",FarmRuntime.lastActivate or "Chờ đánh",target.Model.Name,target.Humanoid.Health,target.Humanoid.MaxHealth))
+	FarmRuntime.status(string.format("%s | %s | HP %.0f/%.0f",modeLabel or FarmRuntime.lastActivate or "Chờ đánh",target.Model.Name,target.Humanoid.Health,target.Humanoid.MaxHealth))
 end
 
 -- Auto Bounty: vòng PvP tách khỏi bộ chọn quái, chỉ dùng di chuyển và Tool thông thường.
@@ -2563,6 +2696,7 @@ function Bounty.step()
 		Bounty.status("Chờ hồi sinh")
 		return
 	end
+	if hum.Sit then hum.Sit=false end
 	if Bounty.blocked(player,char) then
 		Bounty.release()
 		Bounty.status("Đang được bảo vệ hoặc PvP đã tắt")
@@ -3609,6 +3743,18 @@ createNumberRow(itemsPage, "Độ cao né đòn", state.farmHeight, MIN_FARM_HEI
 	state.farmHeight = val
 end)
 
+createCheckbox(itemsPage, "Tự gom quái (Bring Mobs)", state.bringMobsEnabled, 11, function(isOn)
+	state.bringMobsEnabled = isOn
+end)
+
+createCheckbox(itemsPage, "Melee cấu máu -> Kết liễu Súng/Trái", state.farmFinishModeEnabled, 12, function(isOn)
+	state.farmFinishModeEnabled = isOn
+end)
+
+createNumberRow(itemsPage, "Ngưỡng % HP kết liễu", state.finishHpPercent, 10, 60, 5, 12, function(val)
+	state.finishHpPercent = val
+end)
+
 uiRefs.farmQuestLabel = createInfoLabel(itemsPage, "Sea / Lv. / Quest: Chưa quét", 13, 48)
 uiRefs.farmWeaponButton = createFlatButton(itemsPage, "Vũ khí: Tự chọn (bấm đổi)", 14, function()
 	local names=FarmRuntime.weaponList()
@@ -3856,6 +4002,28 @@ createFlatButton(utilityPage,"Bỏ qua đối thủ trong 30 giây",18,function(
 	end
 end)
 createInfoLabel(utilityPage,"Chỉ tìm người khác đội. Dùng vũ khí cận chiến. Khi có đối thủ, Auto Farm và Auto Chest tạm chờ.",19,55)
+
+createSectionDivider(utilityPage, 20)
+
+uiRefs.godModeCheckbox = createCheckbox(utilityPage, "Tự hồi đầy máu / Bất tử (Admin)", state.godModeEnabled, 21, function(isOn)
+	state.godModeEnabled = isOn
+	if fruitRemote then
+		fruitRemote:FireServer("admin_godmode", isOn)
+	end
+	if isOn then
+		local _, hum = getCharacterParts()
+		if hum and hum.Health > 0 then hum.Health = hum.MaxHealth end
+	end
+	syncMiniIndicator()
+end)
+
+createFlatButton(utilityPage, "Gỡ kẹt nhân vật (Reset vật lý)", 22, function()
+	local char, hum, root = getCharacterParts()
+	if not char or not hum or not root then return end
+	hum.Sit = false
+	moveCharacterTo(char, root, CFrame.new(root.Position + Vector3.new(0, 6, 0)))
+	utilityStatusLabel.Text = "Đã gỡ kẹt và nâng nhân vật lên +6 studs"
+end)
 
 trackConn(Players.PlayerRemoving:Connect(function(plr)
 	if Bounty.target and Bounty.target.player==plr then Bounty.release() end
@@ -4261,9 +4429,15 @@ task.spawn(function()
 		updatePlayerEsp(rootPart)
 
 
-		-- Giữ đầy Năng lượng (Stamina) phía Client
+		-- Giữ đầy Năng lượng (Stamina) & Máu (Admin God Mode) phía Client
 		if state.noEnergyEnabled then
 			refillEnergyClient()
+		end
+		if state.godModeEnabled then
+			local _, hum = getCharacterParts()
+			if hum and hum.Health > 0 and hum.Health < hum.MaxHealth then
+				hum.Health = hum.MaxHealth
+			end
 		end
 
 		-- Tự nhặt trái khi đứng gần
