@@ -1254,6 +1254,7 @@ function ChestTracker.normalize(value)
 end
 
 function ChestTracker.value(item, key)
+	if not item then return nil end
 	local attr = item:GetAttribute(key)
 	if attr ~= nil then return attr end
 	local child = item:FindFirstChild(key)
@@ -1569,13 +1570,15 @@ function ChestTracker.step(list, rejectedCount)
 		if pending.character ~= char then ChestTracker.cancelPending(); return end
 		local stillPresent = false
 		for _, entry in ipairs(list) do if entry.Item == pending.item then stillPresent = true; break end end
-		if now - pending.at < 1.4 then return end
 		local cash = ChestTracker.balance()
 		local increase = cash and pending.balance and cash - pending.balance or 0
+		if stillPresent and increase <= 0 and now - pending.at < 1.4 then return end
 		local deviation = (root.Position-pending.position).Magnitude
 		if not stillPresent then
 			if increase > 0 then ChestTracker.status(string.format("Rương không còn thấy; tiền tăng %.0f (chưa xác nhận nguồn)", increase))
 			else ChestTracker.status("Rương không còn thấy; tiền nhận chưa xác nhận") end
+		elseif increase > 0 then
+			ChestTracker.status(string.format("Tiền tăng %.0f sau khi tới rương (chưa xác nhận nguồn)", increase))
 		elseif deviation > 15 then
 			ChestTracker.status(string.format("TP lệch %.0f studs; có thể server kéo lại", deviation))
 			ChestTracker.nextAttempt = now + 4
@@ -1696,6 +1699,7 @@ end
 -- Auto Farm: state machine có xác nhận nhiệm vụ, chỉ dùng dữ liệu client quan sát được.
 local QuestMetadata = {
 	lastGuiScan=-math.huge, guiCache=nil,
+	promptPool={}, promptConnections={}, promptStarted=false,
 	-- Các place chính công khai; place khác phải có Sea metadata rõ ràng.
 	placeSea={[2753915549]=1,[4442272183]=2,[7449423635]=3},
 	-- Bảng gợi ý quái thường theo cấp, không phải quest ID / remote của server.
@@ -1918,6 +1922,7 @@ function FarmRuntime.reset()
 	end
 	FarmRuntime.pending=nil;FarmRuntime.target=nil;FarmRuntime.questKey=nil;FarmRuntime.blockedQuest=nil;FarmRuntime.phase="Idle"
 	FarmRuntime.lastHp=nil;FarmRuntime.lastActivate=nil;FarmRuntime.progressAt=0;FarmRuntime.lastScan=-math.huge
+	table.clear(FarmRuntime.retry)
 	QuestMetadata.lastGuiScan=-math.huge;QuestMetadata.guiCache=nil
 	lastQuestTryTime=-math.huge
 end
@@ -2027,7 +2032,27 @@ function QuestMetadata.promptPosition(prompt)
 	if parent and parent:IsA("BasePart") then return parent.Position end
 	return getItemPosition(parent)
 end
+function QuestMetadata.startPrompts()
+	if QuestMetadata.promptStarted then return end
+	QuestMetadata.promptStarted=true
+	table.insert(QuestMetadata.promptConnections,workspace.DescendantAdded:Connect(function(obj)
+		if obj:IsA("ProximityPrompt") then QuestMetadata.promptPool[obj]=true end
+	end))
+	table.insert(QuestMetadata.promptConnections,workspace.DescendantRemoving:Connect(function(obj)
+		QuestMetadata.promptPool[obj]=nil
+	end))
+	for _,obj in ipairs(workspace:GetDescendants()) do
+		if obj:IsA("ProximityPrompt") then QuestMetadata.promptPool[obj]=true end
+	end
+end
+function QuestMetadata.stopPrompts()
+	for _,conn in ipairs(QuestMetadata.promptConnections) do conn:Disconnect() end
+	table.clear(QuestMetadata.promptConnections)
+	table.clear(QuestMetadata.promptPool)
+	QuestMetadata.promptStarted=false
+end
 function QuestMetadata.collectGivers()
+	QuestMetadata.startPrompts()
 	local list,seen={},{}
 	local function add(prompt)
 		if not prompt or seen[prompt] or not prompt:IsA("ProximityPrompt") or not prompt.Enabled then return end
@@ -2058,8 +2083,10 @@ function QuestMetadata.collectGivers()
 		local pos=QuestMetadata.promptPosition(prompt)
 		if wanted and pos then table.insert(list,{Instance=npc,Prompt=prompt,Position=pos,Target=wanted,MinLevel=min,MaxLevel=max,Sea=sea}) end
 	end
-	-- Quét tất cả prompt vì các NPC thường nằm trong mô hình lồng nhau.
-	for _,obj in ipairs(workspace:GetDescendants()) do if obj:IsA("ProximityPrompt") then add(obj) end end
+	-- Dùng danh sách prompt đã index bằng DescendantAdded để tránh quét toàn bộ Workspace mỗi lần nhận quest.
+	for obj in pairs(QuestMetadata.promptPool) do
+		if obj:IsDescendantOf(workspace) then add(obj) else QuestMetadata.promptPool[obj]=nil end
+	end
 	return list
 end
 function QuestMetadata.selectGiver(givers,level,sea,origin,recommended)
@@ -2366,6 +2393,7 @@ function Bounty.pickTool(char,hum)
 			end
 		end
 	end
+	if not Bounty.weaponName and current and current:IsA("Tool") then return current end
 	return nil
 end
 function Bounty.step()
@@ -2440,8 +2468,9 @@ function Bounty.step()
 		Bounty.status("Không tiến gần hoặc HP không giảm. Bỏ qua 25 giây.")
 		return
 	end
+	local attackRange=math.clamp(QuestMetadata.number(tool,{"AttackRange","Range"}) or 7,5,16)
 	local label=string.format("%s • %.0f studs • HP %.0f",entry.player.DisplayName or entry.player.Name,entry.dist,entry.hum.Health)
-	if entry.dist>5 then
+	if entry.dist>attackRange then
 		if now>=Bounty.moveAt then
 			Bounty.mover=hum
 			hum:MoveTo(entry.root.Position)
@@ -2457,8 +2486,15 @@ function Bounty.step()
 		return
 	end
 	local fresh=Bounty.inspect(target.player,root.Position,os.clock())
-	if not fresh or fresh.char~=target.char or fresh.dist>5 or Bounty.blocked(player,char) then
+	if not fresh or fresh.char~=target.char or Bounty.blocked(player,char) then
 		Bounty.release()
+		return
+	end
+	if fresh.dist>attackRange then
+		Bounty.mover=hum
+		hum:MoveTo(fresh.root.Position)
+		Bounty.moveAt=now+0.4
+		Bounty.status("Đang tiếp cận "..label)
 		return
 	end
 	Bounty.nextSwing=now+0.45
@@ -3436,7 +3472,13 @@ createCheckbox(itemsPage, "ESP rương tiền (chỉ rương đủ dữ liệu)"
 end)
 uiRefs.autoChestCheckbox = createCheckbox(itemsPage, "Auto Chest tiền (TP)", state.autoChestEnabled, 22, function(isOn)
 	state.autoChestEnabled = isOn
-	if not isOn then ChestTracker.cancelPending(); ChestTracker.status("Auto Chest: Đã tắt") end
+	if isOn then
+		table.clear(ChestTracker.retryAfter)
+		ChestTracker.nextAttempt = 0
+	else
+		ChestTracker.cancelPending()
+		ChestTracker.status("Auto Chest: Đã tắt")
+	end
 	syncMiniIndicator()
 end)
 uiRefs.chestCountLabel = createInfoLabel(itemsPage, "Rương tiền đủ dữ liệu: 0", 23, 20)
@@ -3946,6 +3988,7 @@ destroyMenu = function()
 	clearPlayerEsp()
 	FruitTracker.stop()
 	ChestTracker.stop()
+	QuestMetadata.stopPrompts()
 	FarmRuntime.reset()
 	espFolder:Destroy()
 	highlightFolder:Destroy()
