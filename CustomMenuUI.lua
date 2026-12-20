@@ -50,7 +50,7 @@ local FRUIT_CONFIG = {
 -- ==========================================
 local FARM_CONFIG = {
 	-- Tên các thư mục chứa quái / NPC trong Workspace
-	ENEMY_FOLDERS = { "Enemies", "NPCs", "Monsters", "Mobs" },
+	ENEMY_FOLDERS = { "Enemies", "Monsters", "Mobs" },
 
 	-- Tag CollectionService gắn trên quái (tùy chọn)
 	ENEMY_TAG = "Enemy",
@@ -1307,14 +1307,17 @@ function ChestTracker.hasChestIdentity(item)
 end
 
 function ChestTracker.moneyEvidence(item)
-	if not ChestTracker.potential(item) or not ChestTracker.hasChestIdentity(item) or FruitTracker.inCharacterOrStorage(item) then return nil end
+	if not ChestTracker.potential(item) then return nil, "Không có dấu hiệu rương" end
+	if not ChestTracker.hasChestIdentity(item) then return nil, "Tên/marker không xác nhận rương" end
+	if FruitTracker.inCharacterOrStorage(item) then return nil, "Trong nhân vật/NPC" end
 	local kind = ChestTracker.kind(item)
-	if ChestTracker.excludedTypes[kind] or not ChestTracker.visiblePart(item) then return nil end
+	if ChestTracker.excludedTypes[kind] then return nil, "Loại không chọn: " .. kind end
+	if not ChestTracker.visiblePart(item) then return nil, "Ẩn/đã nhặt/trang trí" end
 	-- Metadata phần thưởng mâu thuẫn có quyền phủ quyết tên hoặc tag.
 	for _, key in ipairs({"RewardType", "RewardCurrency", "Currency"}) do
 		local reward = ChestTracker.normalize(ChestTracker.value(item,key))
 		if reward ~= "" then
-			if not ChestTracker.currencyTypes[reward] then return nil end
+			if not ChestTracker.currencyTypes[reward] then return nil, "Không phải tiền: " .. reward end
 		end
 	end
 	for _, key in ipairs({"RewardType", "RewardCurrency", "Currency"}) do
@@ -1332,7 +1335,8 @@ function ChestTracker.moneyEvidence(item)
 	local lootMarker = ChestTracker.value(item,"IsLootChest") == true
 		or ChestTracker.hasAnyTag(item,{"LootChest","TreasureChest"})
 	if ChestTracker.moneyTypes[kind] and lootMarker and ChestTracker.touchPart(item) then return "lootType" end
-	return nil
+	if ChestTracker.moneyTypes[kind] and ChestTracker.touchPart(item) then return nil, "Có loại/touch, thiếu marker loot" end
+	return nil, "Thiếu metadata tiền/loot"
 end
 
 function ChestTracker.canonical(item)
@@ -1394,6 +1398,7 @@ function ChestTracker.collect()
 end
 
 function ChestTracker.status(message)
+	ChestTracker.lastStatus=message
 	if uiRefs.chestStatusLabel then uiRefs.chestStatusLabel.Text = message end
 end
 
@@ -1764,16 +1769,51 @@ function QuestMetadata.snapshot()
 end
 
 function FarmRuntime.status(message)
+	FarmRuntime.lastStatus=message
 	if uiRefs.farmStatusLabel then uiRefs.farmStatusLabel.Text=message end
 end
 function FarmRuntime.reset()
 	FarmRuntime.pending=nil;FarmRuntime.target=nil;FarmRuntime.questKey=nil;FarmRuntime.blockedQuest=nil;FarmRuntime.phase="Idle"
-	FarmRuntime.lastHp=nil;FarmRuntime.progressAt=0;FarmRuntime.lastScan=-math.huge
+	FarmRuntime.lastHp=nil;FarmRuntime.lastActivate=nil;FarmRuntime.progressAt=0;FarmRuntime.lastScan=-math.huge
 	QuestMetadata.lastGuiScan=-math.huge;QuestMetadata.guiCache=nil
 	lastQuestTryTime=-math.huge
 end
+-- Mục tiêu phải là Model quái sống có nguồn xác nhận, không phải player hoặc model lồng trong player.
+function FarmRuntime.playerLinked(model)
+	if not model then return true end
+	if isInsidePlayerCharacter(model) then return true end
+	local node=model
+	while node and node~=workspace do
+		if node:IsA("Model") then
+			-- Chặn cả bản sao nhân vật chưa khớp GetPlayerFromCharacter khi streaming/respawn.
+			local owner=Players:FindFirstChild(node.Name)
+			if owner and owner:IsA("Player") then return true end
+			if node:GetAttribute("IsPlayer")==true then return true end
+			local uid=node:GetAttribute("UserId") or node:GetAttribute("PlayerUserId")
+			if typeof(uid)=="number" and uid>0 and Players:GetPlayerByUserId(uid) then return true end
+		end
+		local name=string.lower(node.Name):gsub("[%s_%-]","")
+		if name=="playercharacters" or name=="characters" or name=="players" then return true end
+		node=node.Parent
+	end
+	return false
+end
+function FarmRuntime.enemyIdentity(model)
+	if not model or not model:IsA("Model") or not model:IsDescendantOf(workspace) then return false,"Không phải Model đang ở Workspace" end
+	if FarmRuntime.playerLinked(model) then return false,"Player/nhân vật" end
+	if model:GetAttribute("IsQuestGiver")==true or CollectionService:HasTag(model,FARM_CONFIG.QUEST_TAG) then return false,"NPC nhiệm vụ" end
+	if model:GetAttribute("IsEnemy")==false then return false,"Không thù địch" end
+	if CollectionService:HasTag(model,FARM_CONFIG.ENEMY_TAG) or model:GetAttribute("IsEnemy")==true then return true,"Marker Enemy" end
+	for _,name in ipairs(FARM_CONFIG.ENEMY_FOLDERS) do
+		local folder=workspace:FindFirstChild(name)
+		if folder and model:IsDescendantOf(folder) then return true,"Folder "..name end
+	end
+	return false,"Không có marker/folder quái"
+end
 function FarmRuntime.validEnemy(data)
-	return data and data.Model:IsDescendantOf(workspace) and data.Root.Parent and data.Humanoid.Parent and data.Humanoid.Health>0
+	if not data or not data.Model or not data.Root or not data.Humanoid then return false end
+	if not FarmRuntime.enemyIdentity(data.Model) then return false end
+	return data.Root:IsA("BasePart") and data.Root:IsDescendantOf(data.Model) and data.Humanoid.Parent==data.Model and data.Humanoid.Health>0
 end
 function FarmRuntime.collectEnemies()
 	local now=os.clock()
@@ -1781,9 +1821,10 @@ function FarmRuntime.collectEnemies()
 	FarmRuntime.lastScan=now
 	local list,seen={},{}
 	local function add(obj)
-		if not obj or seen[obj] or not obj:IsA("Model") or not obj:IsDescendantOf(workspace) or Players:GetPlayerFromCharacter(obj) then return end
+		if not obj or seen[obj] or not FarmRuntime.enemyIdentity(obj) then return end
 		local hum=obj:FindFirstChildOfClass("Humanoid");local root=obj:FindFirstChild("HumanoidRootPart") or obj.PrimaryPart
-		if hum and root and root:IsA("BasePart") and hum.Health>0 then seen[obj]=true;table.insert(list,{Model=obj,Humanoid=hum,Root=root}) end
+		local candidate={Model=obj,Humanoid=hum,Root=root}
+		if FarmRuntime.validEnemy(candidate) then seen[obj]=true;table.insert(list,candidate) end
 	end
 	for _,tagged in ipairs(CollectionService:GetTagged(FARM_CONFIG.ENEMY_TAG)) do add(tagged) end
 	for _,name in ipairs(FARM_CONFIG.ENEMY_FOLDERS) do
@@ -1802,7 +1843,7 @@ function FarmRuntime.pickEnemy(root,wanted)
 			if dist<bestDist then best,bestDist=enemy,dist end
 		end
 	end
-	FarmRuntime.target=best;FarmRuntime.lastHp=best and best.Humanoid.Health or nil;FarmRuntime.progressAt=os.clock()
+	FarmRuntime.target=best;FarmRuntime.lastHp=best and best.Humanoid.Health or nil;FarmRuntime.lastActivate=nil;FarmRuntime.progressAt=os.clock()
 	return best
 end
 function FarmRuntime.isWeapon(tool)
@@ -1849,7 +1890,7 @@ function QuestMetadata.collectGivers()
 		if not prompt or seen[prompt] or not prompt:IsA("ProximityPrompt") or not prompt.Enabled then return end
 		seen[prompt]=true
 		local npc=prompt:FindFirstAncestorOfClass("Model") or prompt.Parent
-		if not npc or (npc:IsA("Model") and Players:GetPlayerFromCharacter(npc)) then return end
+		if not npc or FarmRuntime.playerLinked(npc) then return end
 		local wanted=QuestMetadata.string(prompt,{"QuestTarget","EnemyName","TargetName"}) or QuestMetadata.string(npc,{"QuestTarget","EnemyName","TargetName"})
 		local parsed=QuestMetadata.parseObjective(prompt.ActionText) or QuestMetadata.parseObjective(prompt.ObjectText)
 		wanted=wanted or (parsed and parsed.target)
@@ -1969,6 +2010,7 @@ local function stepAutoFarm()
 	end
 	local target=FarmRuntime.pickEnemy(root,wanted)
 	if not target then FarmRuntime.status(wanted and ("Không thấy quái đúng quest: "..wanted) or "Không thấy quái");return end
+	if not FarmRuntime.validEnemy(target) then FarmRuntime.target=nil;FarmRuntime.status("Mục tiêu không phải quái xác nhận");return end
 	local tool=FarmRuntime.equip(char,hum)
 	if not tool then FarmRuntime.status("Chọn vũ khí trong mục Auto Farm; chưa có Tool phù hợp");return end
 	local now=os.clock()
@@ -1992,10 +2034,140 @@ local function stepAutoFarm()
 		root.AssemblyLinearVelocity=Vector3.zero;root.AssemblyAngularVelocity=Vector3.zero
 		char:PivotTo(CFrame.lookAt(standPos,standPos+facing.Unit)*rootOffset:Inverse())
 	end
-	if (root.Position-targetPos).Magnitude<=range and tool.Parent==char and tool.Enabled and now-lastFarmAttackTime>=FARM_CONFIG.ATTACK_COOLDOWN then
-		lastFarmAttackTime=now;pcall(function() tool:Activate() end)
+	-- Kiểm tra lại mục tiêu sau khi dịch chuyển/đổi Tool; không đánh player kể cả cache cũ.
+	if not FarmRuntime.validEnemy(target) or (wanted and not QuestMetadata.enemyMatches(target.Model,wanted)) then
+		FarmRuntime.target=nil;FarmRuntime.status("Hủy mục tiêu không khớp quest/quái");return
 	end
-	FarmRuntime.status(string.format("Thử đánh: %s | %s | HP %.0f/%.0f",target.Model.Name,tool.Name,target.Humanoid.Health,target.Humanoid.MaxHealth))
+	if (root.Position-targetPos).Magnitude>range then FarmRuntime.status("Ngoài tầm đánh; server/vị trí có thể chưa đồng bộ");return end
+	if tool.Parent~=char then FarmRuntime.status("Tool chưa equip được: "..tool.Name);return end
+	if not tool.Enabled then FarmRuntime.status("Tool chưa sẵn sàng: "..tool.Name);return end
+	if now-lastFarmAttackTime>=FARM_CONFIG.ATTACK_COOLDOWN then
+		lastFarmAttackTime=now
+		local ok=pcall(function() tool:Activate() end)
+		FarmRuntime.lastActivate=ok and "Đã gọi Activate" or "Activate lỗi"
+	end
+	FarmRuntime.status(string.format("%s | %s | HP %.0f/%.0f",FarmRuntime.lastActivate or "Chờ đánh",target.Model.Name,target.Humanoid.Health,target.Humanoid.MaxHealth))
+end
+
+-- CHẨN ĐOÁN CỤC BỘ: chỉ quét trạng thái hiển thị, đối tượng lân cận; không ghi dữ liệu ra ngoài.
+local Diagnostic = {}
+function Diagnostic.dist(part,root)
+	if not part or not root then return math.huge end
+	return (part.Position-root.Position).Magnitude
+end
+function Diagnostic.appendNear(list,entry,limit)
+	table.insert(list,entry)
+	table.sort(list,function(a,b) return a.distance<b.distance end)
+	if #list>limit then table.remove(list) end
+end
+function Diagnostic.safeQuestLabel(obj)
+	local node=obj
+	while node and node~=playerGui do
+		local name=string.lower(node.Name)
+		if name:find("chat",1,true) or name:find("playerlist",1,true) or name:find("leaderboard",1,true) then return false end
+		node=node.Parent
+	end
+	return true
+end
+function Diagnostic.quest()
+	QuestMetadata.lastGuiScan=-math.huge
+	local q=QuestMetadata.snapshot()
+	local sea,level=QuestMetadata.sea(),QuestMetadata.level()
+	local route=QuestMetadata.recommend(sea,level)
+	local lines={"QUEST", FarmRuntime.routeText(sea,level,route), "Nguồn: "..tostring(q.source), "Active: "..tostring(q.active).." | Target: "..tostring(q.target), "Tiến độ: "..tostring(q.progress or "?").."/"..tostring(q.total or "?"), "Farm: "..tostring(FarmRuntime.lastStatus or "chưa chạy")}
+	local visibleCount=0
+	for _,obj in ipairs(playerGui:GetDescendants()) do
+		if (obj:IsA("TextLabel") or obj:IsA("TextButton")) and QuestMetadata.visibleGui(obj) and Diagnostic.safeQuestLabel(obj) then
+			local t=string.lower(obj.Text or "")
+			-- Chỉ giữ dòng mục tiêu/progress, không đọc chat hoặc thông tin người chơi.
+			if t:match("^%s*defeat%s+%d+") or t:match("^%s*kill%s+%d+") or t:match("^%s*%d+%s*/%s*%d+%s*$") or t:match("^%s*đánh bại%s+%d+") then
+				visibleCount=visibleCount+1
+				if visibleCount<=4 then table.insert(lines,"UI: "..string.sub(obj.Text,1,100).." | Panel: "..tostring(QuestMetadata.questPanel(obj) and QuestMetadata.questPanel(obj).Name or "chưa nhận diện")) end
+			end
+		end
+	end
+	if visibleCount==0 then table.insert(lines,"Không có dòng nhiệm vụ/progress hiển thị.") end
+	local _,_,root=getCharacterParts()
+	if root then
+		local nearPrompt,nearClick=0,0
+		for _,obj in ipairs(workspace:GetDescendants()) do
+			if obj:IsA("ProximityPrompt") or obj:IsA("ClickDetector") then
+				local parent=obj.Parent
+				local pos=obj:IsA("ProximityPrompt") and QuestMetadata.promptPosition(obj) or getItemPosition(parent)
+				if pos and (pos-root.Position).Magnitude<=35 then
+					if obj:IsA("ProximityPrompt") then nearPrompt=nearPrompt+1 else nearClick=nearClick+1 end
+				end
+			end
+		end
+		table.insert(lines,string.format("Trong 35 studs: %d Prompt / %d ClickDetector",nearPrompt,nearClick))
+	end
+	local givers=QuestMetadata.collectGivers()
+	table.insert(lines,"Prompt có mục tiêu xác nhận: "..#givers)
+	return table.concat(lines,"\n")
+end
+function Diagnostic.enemies()
+	local _,_,root=getCharacterParts()
+	if not root then return "Nhân vật chưa sẵn sàng" end
+	local q=QuestMetadata.snapshot()
+	local list,seen={},{}
+	local excluded=0
+	local function add(obj)
+		if not obj or seen[obj] or not obj:IsA("Model") then return end
+		seen[obj]=true
+		local humanoid=obj:FindFirstChildOfClass("Humanoid")
+		local part=obj:FindFirstChild("HumanoidRootPart") or obj.PrimaryPart
+		if not humanoid or not part or not part:IsA("BasePart") then return end
+		local dist=Diagnostic.dist(part,root)
+		if dist>120 then return end
+		if FarmRuntime.playerLinked(obj) then excluded=excluded+1;return end
+		local ok,reason=FarmRuntime.enemyIdentity(obj)
+		local matched=q.target and QuestMetadata.enemyMatches(obj,q.target)
+		Diagnostic.appendNear(list,{distance=dist,name=obj.Name,reason=ok and "Quái" or reason,matched=matched,hp=humanoid.Health},6)
+	end
+	for _,name in ipairs({"Enemies","NPCs","Monsters","Mobs"}) do
+		local f=workspace:FindFirstChild(name)
+		if f then for _,obj in ipairs(f:GetDescendants()) do if obj:IsA("Model") then add(obj) end end end
+	end
+	for _,obj in ipairs(CollectionService:GetTagged(FARM_CONFIG.ENEMY_TAG)) do add(obj) end
+	local lines={"QUÁI TRONG 120 STUDS", "Quest target: "..tostring(q.target),"Player đã loại: "..excluded,"Farm: "..tostring(FarmRuntime.lastStatus or "chưa chạy")}
+	for _,item in ipairs(list) do
+		table.insert(lines,string.format("%s %.0f studs HP %.0f | %s %s",item.name,item.distance,item.hp,item.reason,item.matched and "[khớp]" or "[không khớp]"))
+	end
+	if #list==0 then table.insert(lines,"Không có model quái/NPC quan sát được trong vùng.") end
+	return table.concat(lines,"\n")
+end
+function Diagnostic.chests()
+	local _,_,root=getCharacterParts()
+	if not root then return "Nhân vật chưa sẵn sàng" end
+	local approved,rejected=ChestTracker.collect()
+	local near,seen={},{}
+	local function add(item)
+		if not item or seen[item] or not item:IsDescendantOf(workspace) or FarmRuntime.playerLinked(item) then return end
+		if not (item:IsA("Model") or item:IsA("BasePart")) then return end
+		local part=ChestTracker.touchPart(item) or getWorldPart(item)
+		local dist=Diagnostic.dist(part,root)
+		if dist>40 then return end
+		seen[item]=true
+		local verified,reason=ChestTracker.moneyEvidence(item)
+		Diagnostic.appendNear(near,{distance=dist,name=item.Name,kind=ChestTracker.kind(item),touch=ChestTracker.touchPart(item)~=nil,reason=verified and ("Đủ: "..verified) or reason,parent=item.Parent and item.Parent.Name or "?"},6)
+	end
+	for item in pairs(ChestTracker.pool) do add(item) end
+	for _,entry in ipairs(approved) do add(entry.Item) end
+	-- Nếu tên khác Chest, chỉ báo vài vật chạm được sát nhân vật; KHÔNG ESP hoặc dịch chuyển chúng.
+	if #near<4 then
+		local ok,parts=pcall(function()
+			local params=OverlapParams.new();params.MaxParts=80;params.FilterType=Enum.RaycastFilterType.Exclude
+			params.FilterDescendantsInstances=player.Character and {player.Character} or {}
+			return workspace:GetPartBoundsInRadius(root.Position,12,params)
+		end)
+		if ok then for _,part in ipairs(parts) do if part.CanTouch and part:FindFirstChildOfClass("TouchTransmitter") then add(part) end end end
+	end
+	local lines={"RƯƠNG GẦN (40 STUDS)","Đủ dữ liệu trên client: "..#approved.." | Bỏ qua: "..rejected,"Auto Chest: "..tostring(ChestTracker.lastStatus or "chưa chạy")}
+	for _,c in ipairs(near) do
+		table.insert(lines,string.format("%s [%.0f studs] | cha: %s\nLoại: %s; touch: %s; %s",c.name,c.distance,c.parent,c.kind~="" and c.kind or "?",tostring(c.touch),c.reason or "Chưa xác nhận"))
+	end
+	if #near==0 then table.insert(lines,"Không thấy ứng viên; đứng sát rương tiền thật rồi quét lại.") end
+	return table.concat(lines,"\n")
 end
 
 -- ==========================================
@@ -2523,10 +2695,29 @@ local function createTab(id, title, order, totalTabs)
 	return page
 end
 
-local movementPage = createTab("movement", "Di chuyển", 1, 4)
-local itemsPage = createTab("items", "Vật phẩm", 2, 4)
-local utilityPage = createTab("utility", "Tiện ích", 3, 4)
-local settingsPage = createTab("settings", "Cài đặt", 4, 4)
+local movementPage = createTab("movement", "Di chuyển", 1, 5)
+local itemsPage = createTab("items", "Vật phẩm", 2, 5)
+local utilityPage = createTab("utility", "Tiện ích", 3, 5)
+local settingsPage = createTab("settings", "Cài đặt", 4, 5)
+local diagnosticsPage = createTab("diagnostics", "Chẩn đoán", 5, 5)
+
+uiRefs.diagReport=createInfoLabel(diagnosticsPage,"Đứng gần NPC hoặc rương. Chọn nút quét, chụp ảnh kết quả.",5,250)
+uiRefs.diagReport.TextYAlignment=Enum.TextYAlignment.Top
+uiRefs.diagReport.TextTruncate=Enum.TextTruncate.None
+uiRefs.diagReport.AutomaticSize=Enum.AutomaticSize.Y
+uiRefs.diagReport.Size=UDim2.new(1,-6,0,0)
+function Diagnostic.run(scanner)
+	uiRefs.diagReport.Text="Đang quét dữ liệu client..."
+	task.defer(function()
+		if not isAlive then return end
+		local ok,result=pcall(scanner)
+		if isAlive then uiRefs.diagReport.Text=ok and result or ("Quét lỗi: "..tostring(result)) end
+	end)
+end
+createFlatButton(diagnosticsPage,"Quét nhiệm vụ / NPC",1,function() Diagnostic.run(Diagnostic.quest) end)
+createFlatButton(diagnosticsPage,"Quét quái lân cận",2,function() Diagnostic.run(Diagnostic.enemies) end)
+createFlatButton(diagnosticsPage,"Quét rương gần nhân vật",3,function() Diagnostic.run(Diagnostic.chests) end)
+createSectionDivider(diagnosticsPage,4)
 
 -- ==========================================
 -- TAB 1: DI CHUYỂN
